@@ -1,8 +1,10 @@
 # grokathon
 
-Dev environment for tomorrow's Grok hackathon. Stack not chosen yet —
-`starters/` has a working, verified reference client per language so
-whichever direction the idea takes, you're not writing Grok plumbing live.
+Dev environment for tomorrow's Grok hackathon. Leading candidate idea is
+**Realmweaver** (see `docs/PROTOCOL.md` for the shared-state contract draft)
+— pending Abi's read on the brief — but nothing here is locked until the
+team agrees at 9am, so `starters/` stays generic, verified boilerplate
+either way.
 
 ## Quick start (once you have the API key)
 ```
@@ -10,10 +12,19 @@ cp .env.example .env      # fill in XAI_API_KEY
 source scripts/env.sh
 make run-go      # or run-node / run-python
 ```
-All three starters do the same two things: a streaming chat call and a
-tool-calling call, against `grok-4.5` via the OpenAI-compatible endpoint
-(`https://api.x.ai/v1`). Deps are already installed (`starters/node/node_modules`,
+All three starters do the same two things against `grok-4.5` via the
+OpenAI-compatible endpoint (`https://api.x.ai/v1`): a streaming chat call
+and a tool-calling call. Deps are already installed (`starters/node/node_modules`,
 `starters/python/.venv`) so this works even offline.
+
+The Go starter additionally has working (compiled, not yet live-tested —
+needs a real key) clients for the other two surfaces:
+- `starters/go/grok/imagine.go` — image gen, video gen, and video
+  *extension* (last-frame chaining) against the real endpoints
+  (`/v1/images/generations`, `/v1/videos/generations`, `/v1/videos/extensions`).
+- `starters/go/grok/voice.go` — realtime speech-to-speech over the
+  `wss://api.x.ai/v1/realtime` protocol: session config, tool-calling
+  inside a voice session, text-turn testing without a mic yet.
 
 ## What's set up
 - `.claude/agents/` — `ideator`, `scaffolder`, `debugger`, `demo-prep`
