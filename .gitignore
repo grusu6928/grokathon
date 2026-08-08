@@ -1,0 +1,23 @@
+.env
+.env.local
+
+# Go
+starters/go/bin/
+starters/go/*.exe
+
+# Node
+starters/node/node_modules/
+starters/node/dist/
+npm-debug.log*
+
+# Python
+starters/python/__pycache__/
+starters/python/*.pyc
+starters/python/.venv/
+starters/python/venv/
+
+# OS
+.DS_Store
+
+# Claude Code local state
+.claude/settings.local.json
