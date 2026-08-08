@@ -3,7 +3,12 @@
 Dev environment for the Grok hackathon. Project not locked yet — `starters/`
 is generic, verified boilerplate for every xAI API surface, so whichever
 direction the idea takes, nobody's writing Grok plumbing live. Candidate
-project drafts live on feature branches (`feature/realmweaver`).
+project drafts live on feature branches (`feature/realmweaver`,
+`feature/sidecar`).
+
+This branch: **Sidecar** — a `grok-build` TUI mode that turns X from a
+distraction into a context-aware feed while coding (see
+`docs/PROTOCOL.md` for the full design, feature set, and build plan).
 
 ## Quick start (once you have the API key)
 ```
