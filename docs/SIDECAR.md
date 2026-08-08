@@ -10,13 +10,22 @@ you're waiting on the agent; it freezes the moment you type.
 Everyone tabs to x.com when their agent starts grinding. SIDECAR keeps the
 dopamine in the terminal and points it at your own project.
 
-## The three card types (each maps to one API surface)
+## The feed: live mixed media, curated — never generated "just because"
 
-| Card | Source | What it is |
+The feed is a single live stream of text, images, and video — pulled from
+X or generated — in whatever mix the moment calls for. Each cycle, the
+**curator** (grok-4.5, seeded by the distiller's read of the session)
+decides what the most valuable next card is:
+
+| Curator action | Source | When it's chosen |
 |---|---|---|
-| Real | `x_search` via `POST /v1/responses` (verified working; 2-4 min latency hides inside agent-wait windows) | Posts about the exact API/idea in your session: prior art, people fighting the same bug, relevant releases |
-| Idea | Grok Imagine | When the distiller detects a NEW idea forming in the session, Imagine renders it — your half-formed concept comes back as a visual ~90s after you typed it |
-| Synth | grok-build | Runnable micro-artifacts: "the 20-line PoC of what you just described," applyable with a keypress |
+| Pull | `x_search` via `POST /v1/responses` (verified; 2-4 min latency hides inside agent-wait windows) | Default. Real posts — text, images, native video — about the exact API/idea in the session: prior art, same-bug threads, releases |
+| Render | Grok Imagine | ONLY when visualizing earns its cost: a genuinely new idea formed in the session and seeing it would sharpen it. Every generated card carries the curator's one-line justification |
+| Build | grok-build | The user described something small enough to hand back runnable: "the 20-line PoC of what you just said," applyable with a keypress |
+| Hold | — | Nothing worth showing beats filler. An empty slot is a feature |
+
+Generation-on-justification is also a pitch line: every AI feed today
+generates to fill space; this one has to argue for each card it makes.
 
 ## Architecture
 
@@ -51,8 +60,9 @@ NOT doing: feed narration aloud — bolted-on, bad in a shared room.
 | Abi | Install page + counter (Most Users evidence) | 1 |
 | Both | Integration + rehearsal + fallback recording | 1.5 each |
 
-Cut line, in order: Synth cards → install counter → Idea-card animation
-(static images stay). Never cut: distiller, Real cards, freeze-on-typing.
+Cut line, in order: Build cards → install counter → generated video
+(pulled video + static images stay). Never cut: distiller, curator with
+pull cards, freeze-on-typing.
 
 ## Kill-risks (burn down by deadline)
 
