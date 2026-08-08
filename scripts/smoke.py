@@ -86,6 +86,10 @@ def main() -> int:
     for name, fn in checks:
         try:
             fn()
+        except requests.HTTPError as e:
+            body = e.response.text[:200] if e.response is not None else ""
+            print(f"{name:11} FAIL {e} — {body}")
+            failed = True
         except Exception as e:
             print(f"{name:11} FAIL {type(e).__name__}: {e}")
             failed = True
