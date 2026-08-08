@@ -1,10 +1,9 @@
 # grokathon
 
-Dev environment for tomorrow's Grok hackathon. Leading candidate idea is
-**Realmweaver** (see `docs/PROTOCOL.md` for the shared-state contract draft)
-— pending Abi's read on the brief — but nothing here is locked until the
-team agrees at 9am, so `starters/` stays generic, verified boilerplate
-either way.
+Dev environment for the Grok hackathon. Project not locked yet — `starters/`
+is generic, verified boilerplate for every xAI API surface, so whichever
+direction the idea takes, nobody's writing Grok plumbing live. Candidate
+project drafts live on feature branches (`feature/realmweaver`).
 
 ## Quick start (once you have the API key)
 ```
