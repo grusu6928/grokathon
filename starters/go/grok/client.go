@@ -45,11 +45,33 @@ func NewClientFromEnv() (*Client, error) {
 	}, nil
 }
 
+// Message.Content is a string for plain text, or []ContentPart for
+// multimodal (text + images) — use VisionMessage to build the latter.
 type Message struct {
 	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
+	Content    any        `json:"content,omitempty"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
+}
+
+type ContentPart struct {
+	Type     string    `json:"type"` // "text" | "image_url"
+	Text     string    `json:"text,omitempty"`
+	ImageURL *ImageRef `json:"image_url,omitempty"`
+}
+
+type ImageRef struct {
+	URL string `json:"url"` // https URL or data:image/jpeg;base64,... URI
+}
+
+// VisionMessage builds a user message carrying text plus one or more
+// images (camera frames as base64 data URIs, or hosted URLs).
+func VisionMessage(text string, imageURLs ...string) Message {
+	parts := []ContentPart{{Type: "text", Text: text}}
+	for _, u := range imageURLs {
+		parts = append(parts, ContentPart{Type: "image_url", ImageURL: &ImageRef{URL: u}})
+	}
+	return Message{Role: "user", Content: parts}
 }
 
 type Tool struct {
