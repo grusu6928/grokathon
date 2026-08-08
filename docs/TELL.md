@@ -52,8 +52,15 @@ counter → emotion tier (gestures stay) → overlay polish.
 1. **Vision latency >3s per window** → contact-sheet batching; verify with
    real key by 2:30pm.
 2. **Deny-reason not surfaced to model** (fail-open semantics) → verify by
-   2:30pm with a live grok-build session; fallback: sidecar writes signal
-   to a file the agent's CLAUDE-equivalent instructs it to check.
+   2:30pm with a live grok-build session; fallback: fork grok-build
+   (Apache 2.0, local builds explicitly permitted, no PR needed) and patch
+   affect injection into the conversation loop directly. Fork also unlocks
+   mid-stream interruption — keep as the ~7pm encore if ahead of schedule,
+   but the PLUGIN stays the distribution path (one-command install =
+   the Most Users counter; a forked binary gets zero room installs).
+3. Also capture the typing window: `UserPromptSubmit` tap → sidecar samples
+   user mood while the prompt was written → pre-arms the intervention
+   threshold before the agent acts.
 3. **Stage lighting breaks classification** → gesture tier is the
    rehearsed script; emotion tier is the encore if it's working.
 
