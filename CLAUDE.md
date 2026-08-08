@@ -17,6 +17,16 @@ becomes the actual app; delete the unused starters then.
 - Python: `cd starters/python && ./.venv/bin/python main.py`
 - `source scripts/env.sh` loads `.env` into the current shell.
 
+## Testing
+- `make smoke` = one cheap live call per surface + prints rate-limit headers.
+  Run it when the key arrives and after any auth/endpoint change — not in the
+  inner loop. `make smoke-video` adds one real video job (costs money, opt-in).
+- World-state/speculative code depends on a generator interface; tests inject
+  a fake with simulated latency — never live Imagine. Always `go test -race`
+  on concurrent code.
+- Never assert on LLM/video output content (non-deterministic) — test the
+  plumbing in code, eyeball the content by walking the demo path.
+
 ## Ground rules (hackathon mode)
 - Ship the demo path first. No new abstractions, config layers, or "for later"
   code unless asked. Three similar lines beats a premature helper.

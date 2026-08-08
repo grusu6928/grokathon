@@ -15,3 +15,9 @@ run-python:
 
 fmt:
 	cd starters/go && gofmt -w .
+
+smoke:
+	./starters/python/.venv/bin/python scripts/smoke.py
+
+smoke-video:
+	./starters/python/.venv/bin/python scripts/smoke.py --video
