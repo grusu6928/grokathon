@@ -1,64 +1,211 @@
-"""Supabase access with in-memory fixture fallback."""
+"""Postgres catalog via direct connection string (no Supabase service role).
+
+Uses ``DB_CONNECTION_STRING`` / ``DATABASE_URL`` with psycopg + pgvector.
+Falls back to in-memory fixtures when unset or ``FEEDER_FIXTURE_MODE=1``.
+"""
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from app.config import Settings, get_settings
 from app.sources.catalog import content_hash, load_fixture_catalog
 
 log = logging.getLogger("feeder.db")
 
+_SCHEMA_CANDIDATES = [
+    Path(__file__).resolve().parents[1] / "migrations_0001_init.sql",
+    Path(__file__).resolve().parents[2]
+    / "grokathon-shared"
+    / "SCHEMA"
+    / "0001_init.sql",
+]
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _normalize_dsn(dsn: str) -> str:
+    """Ensure sslmode=require for Supabase-style hosts when missing."""
+    dsn = dsn.strip()
+    if "sslmode=" in dsn:
+        return dsn
+    if "supabase.co" in dsn or "amazonaws.com" in dsn:
+        sep = "&" if "?" in dsn else "?"
+        return f"{dsn}{sep}sslmode=require"
+    return dsn
+
+
+def _vec_literal(emb: list[float] | None) -> str | None:
+    if not emb:
+        return None
+    return "[" + ",".join(f"{float(x):.8g}" for x in emb) + "]"
+
+
+def _row_to_item(row: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a DB row into a FeedItem-shaped dict."""
+    out = dict(row)
+    # psycopg may return datetime
+    ca = out.get("created_at")
+    if hasattr(ca, "isoformat"):
+        out["created_at"] = ca.isoformat().replace("+00:00", "Z")
+    # jsonb already dict
+    for key in ("media", "provenance", "engagement"):
+        val = out.get(key)
+        if isinstance(val, str):
+            try:
+                out[key] = json.loads(val)
+            except json.JSONDecodeError:
+                pass
+    # embedding may be string or list
+    emb = out.get("embedding")
+    if isinstance(emb, str) and emb.startswith("["):
+        try:
+            out["embedding"] = json.loads(emb)
+        except json.JSONDecodeError:
+            out["embedding"] = None
+    prov = out.get("provenance") or {}
+    if "ai_generated" not in out:
+        out["ai_generated"] = bool(prov.get("ai_generated")) if isinstance(prov, dict) else False
+    return out
+
+
 class FeedStore:
-    """Catalog store: Supabase when configured, else process-local fixtures."""
+    """Catalog store: Postgres via DSN, else process-local fixtures."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
-        self._sb = None
+        self._dsn: str | None = None
         self._mem: list[dict[str, Any]] = []
         self._impressions: list[dict[str, Any]] = []
         self._feedback: list[dict[str, Any]] = []
-        self._fingerprints: list[dict[str, Any]] = []
-        if not self.settings.has_supabase or self.settings.fixture_mode:
-            self._mem = [dict(x) for x in load_fixture_catalog()]
-            log.info("FeedStore: fixture/memory mode (%d items)", len(self._mem))
-        else:
-            try:
-                from supabase import create_client
 
-                self._sb = create_client(
-                    self.settings.supabase_url,
-                    self.settings.supabase_service_role_key,
-                )
-                log.info("FeedStore: supabase connected")
+        use_pg = (
+            self.settings.has_postgres
+            and not self.settings.feeder_fixture_mode
+        )
+        if use_pg:
+            try:
+                self._dsn = _normalize_dsn(self.settings.db_connection_string or "")
+                self._connect_and_prepare()
+                log.info("FeedStore: postgres connected")
+                return
             except Exception as e:
-                log.warning("supabase init failed, falling back to fixtures: %s", e)
-                self._mem = [dict(x) for x in load_fixture_catalog()]
+                log.warning("postgres init failed, falling back to fixtures: %s", e)
+                self._dsn = None
+
+        self._mem = [dict(x) for x in load_fixture_catalog()]
+        log.info("FeedStore: fixture/memory mode (%d items)", len(self._mem))
 
     @property
     def using_memory(self) -> bool:
-        return self._sb is None
+        return self._dsn is None
+
+    def _connect(self):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        assert self._dsn
+        return psycopg.connect(self._dsn, row_factory=dict_row)
+
+    def _connect_and_prepare(self) -> None:
+        """Open connection, ensure schema, seed if empty."""
+        with self._connect() as conn:
+            conn.execute("SELECT 1")
+            self._ensure_schema(conn)
+            conn.commit()
+            n = conn.execute("SELECT count(*) AS c FROM feed_items").fetchone()
+            count = int((n or {}).get("c") or 0)
+            if count == 0:
+                self._seed_fixtures(conn)
+                conn.commit()
+                log.info("FeedStore: seeded fixtures into postgres")
+
+    def _ensure_schema(self, conn) -> None:
+        exists = conn.execute(
+            """
+            SELECT EXISTS (
+              SELECT 1 FROM information_schema.tables
+              WHERE table_schema = 'public' AND table_name = 'feed_items'
+            ) AS e
+            """
+        ).fetchone()
+        if exists and exists.get("e"):
+            # ensure vector extension at least
+            try:
+                conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            except Exception:
+                pass
+            return
+        sql_path = next((p for p in _SCHEMA_CANDIDATES if p.is_file()), None)
+        if not sql_path:
+            raise RuntimeError("schema SQL not found; cannot init postgres")
+        sql = sql_path.read_text()
+        conn.execute(sql)
+        log.info("FeedStore: applied schema from %s", sql_path.name)
+
+    def _seed_fixtures(self, conn) -> None:
+        from psycopg.types.json import Jsonb
+
+        for it in load_fixture_catalog():
+            h = it.get("content_hash") or content_hash(
+                it.get("title") or "", it.get("body_md") or ""
+            )
+            conn.execute(
+                """
+                INSERT INTO feed_items (
+                  id, user_id, author_id, workspace_key, source_type,
+                  title, body_md, media, provenance, content_hash,
+                  topic_key, quality_score, engagement
+                ) VALUES (
+                  %(id)s, %(user_id)s, %(author_id)s, %(workspace_key)s, %(source_type)s,
+                  %(title)s, %(body_md)s, %(media)s, %(provenance)s, %(content_hash)s,
+                  %(topic_key)s, %(quality_score)s, %(engagement)s
+                )
+                ON CONFLICT (content_hash) DO NOTHING
+                """,
+                {
+                    "id": it.get("id") or str(uuid.uuid4()),
+                    "user_id": it.get("user_id"),
+                    "author_id": it.get("author_id"),
+                    "workspace_key": it.get("workspace_key"),
+                    "source_type": it["source_type"],
+                    "title": it["title"],
+                    "body_md": it.get("body_md") or "",
+                    "media": Jsonb(it.get("media") or {}),
+                    "provenance": Jsonb(it.get("provenance") or {"ai_generated": False}),
+                    "content_hash": h,
+                    "topic_key": it.get("topic_key"),
+                    "quality_score": it.get("quality_score") or 0.5,
+                    "engagement": Jsonb(it.get("engagement") or {}),
+                },
+            )
 
     def list_catalog(self, limit: int = 200) -> list[dict[str, Any]]:
-        if self._sb is None:
+        if self._dsn is None:
             return list(self._mem)[:limit]
         try:
-            res = (
-                self._sb.table("feed_items")
-                .select("*")
-                .order("created_at", desc=True)
-                .limit(limit)
-                .execute()
-            )
-            return list(res.data or [])
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, user_id, author_id, workspace_key, source_type,
+                           title, body_md, media, provenance, content_hash,
+                           topic_key, embedding::text AS embedding,
+                           quality_score, engagement, created_at
+                    FROM feed_items
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [_row_to_item(dict(r)) for r in rows]
         except Exception as e:
             log.warning("list_catalog failed: %s", e)
             if not self._mem:
@@ -70,23 +217,19 @@ class FeedStore:
         row.setdefault("id", str(uuid.uuid4()))
         row.setdefault("created_at", _now())
         if not row.get("content_hash"):
-            row["content_hash"] = content_hash(row.get("title") or "", row.get("body_md") or "")
-        # strip ranker-only fields that aren't columns
-        for k in ("score", "reason_chips", "embedding", "store_count"):
-            # keep embedding if list for supabase
-            pass
+            row["content_hash"] = content_hash(
+                row.get("title") or "", row.get("body_md") or ""
+            )
         emb = row.pop("embedding", None)
         score = row.pop("score", None)
         chips = row.pop("reason_chips", None)
         row.pop("store_count", None)
 
-        if self._sb is None:
-            # exact dupe by content_hash
-            for i, existing in enumerate(self._mem):
+        if self._dsn is None:
+            for existing in self._mem:
                 if existing.get("content_hash") == row["content_hash"]:
                     return existing
             self._mem.insert(0, row)
-            # reattach for response
             if score is not None:
                 row["score"] = score
             if chips is not None:
@@ -94,29 +237,55 @@ class FeedStore:
             return row
 
         try:
-            payload = {
-                "id": row["id"],
-                "user_id": row.get("user_id"),
-                "author_id": row.get("author_id"),
-                "workspace_key": row.get("workspace_key"),
-                "source_type": row["source_type"],
-                "title": row["title"],
-                "body_md": row.get("body_md") or "",
-                "media": row.get("media") or {},
-                "provenance": row.get("provenance") or {"ai_generated": False},
-                "content_hash": row["content_hash"],
-                "topic_key": row.get("topic_key"),
-                "quality_score": row.get("quality_score") or 0.5,
-                "engagement": row.get("engagement") or {},
-            }
-            if emb is not None:
-                payload["embedding"] = emb
-            res = (
-                self._sb.table("feed_items")
-                .upsert(payload, on_conflict="content_hash")
-                .execute()
-            )
-            data = (res.data or [payload])[0]
+            from psycopg.types.json import Jsonb
+
+            vec = _vec_literal(emb if isinstance(emb, list) else None)
+            with self._connect() as conn:
+                result = conn.execute(
+                    """
+                    INSERT INTO feed_items (
+                      id, user_id, author_id, workspace_key, source_type,
+                      title, body_md, media, provenance, content_hash,
+                      topic_key, embedding, quality_score, engagement
+                    ) VALUES (
+                      %(id)s, %(user_id)s, %(author_id)s, %(workspace_key)s, %(source_type)s,
+                      %(title)s, %(body_md)s, %(media)s, %(provenance)s, %(content_hash)s,
+                      %(topic_key)s, %(embedding)s::vector, %(quality_score)s, %(engagement)s
+                    )
+                    ON CONFLICT (content_hash) DO UPDATE SET
+                      title = EXCLUDED.title,
+                      body_md = EXCLUDED.body_md,
+                      media = EXCLUDED.media,
+                      provenance = EXCLUDED.provenance,
+                      quality_score = EXCLUDED.quality_score,
+                      embedding = COALESCE(EXCLUDED.embedding, feed_items.embedding),
+                      engagement = feed_items.engagement || EXCLUDED.engagement
+                    RETURNING id, user_id, author_id, workspace_key, source_type,
+                              title, body_md, media, provenance, content_hash,
+                              topic_key, embedding::text AS embedding,
+                              quality_score, engagement, created_at
+                    """,
+                    {
+                        "id": row["id"],
+                        "user_id": row.get("user_id"),
+                        "author_id": row.get("author_id"),
+                        "workspace_key": row.get("workspace_key"),
+                        "source_type": row["source_type"],
+                        "title": row["title"],
+                        "body_md": row.get("body_md") or "",
+                        "media": Jsonb(row.get("media") or {}),
+                        "provenance": Jsonb(
+                            row.get("provenance") or {"ai_generated": False}
+                        ),
+                        "content_hash": row["content_hash"],
+                        "topic_key": row.get("topic_key"),
+                        "embedding": vec,
+                        "quality_score": row.get("quality_score") or 0.5,
+                        "engagement": Jsonb(row.get("engagement") or {}),
+                    },
+                ).fetchone()
+                conn.commit()
+            data = _row_to_item(dict(result)) if result else row
             if score is not None:
                 data["score"] = score
             if chips is not None:
@@ -133,36 +302,43 @@ class FeedStore:
         query_id: str,
         items: list[dict[str, Any]],
     ) -> None:
-        rows = []
-        for pos, it in enumerate(items):
-            rows.append(
-                {
-                    "user_id": user_id,
-                    "item_id": it.get("id"),
-                    "query_id": query_id,
-                    "position": pos,
-                    "created_at": _now(),
-                }
-            )
-        if self._sb is None:
+        rows = [
+            {
+                "user_id": user_id,
+                "item_id": it.get("id"),
+                "query_id": query_id,
+                "position": pos,
+            }
+            for pos, it in enumerate(items)
+            if it.get("id")
+        ]
+        if not rows:
+            return
+        if self._dsn is None:
+            for r in rows:
+                r["created_at"] = _now()
             self._impressions.extend(rows)
             return
         try:
-            self._sb.table("impressions").insert(rows).execute()
+            with self._connect() as conn:
+                for r in rows:
+                    conn.execute(
+                        """
+                        INSERT INTO impressions (user_id, item_id, query_id, position)
+                        VALUES (%(user_id)s, %(item_id)s::uuid, %(query_id)s::uuid, %(position)s)
+                        """,
+                        r,
+                    )
+                conn.commit()
         except Exception as e:
             log.warning("log_impressions failed: %s", e)
             self._impressions.extend(rows)
 
     def log_feedback(self, user_id: str, item_id: str, action: str) -> None:
-        row = {
-            "user_id": user_id,
-            "item_id": item_id,
-            "action": action,
-            "created_at": _now(),
-        }
-        if self._sb is None:
+        row = {"user_id": user_id, "item_id": item_id, "action": action}
+        if self._dsn is None:
+            row["created_at"] = _now()
             self._feedback.append(row)
-            # bump store_count in mem
             if action == "store":
                 for it in self._mem:
                     if it.get("id") == item_id:
@@ -171,12 +347,33 @@ class FeedStore:
                         it["engagement"] = eng
             return
         try:
-            self._sb.table("feedback").insert(row).execute()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO feedback (user_id, item_id, action)
+                    VALUES (%(user_id)s, %(item_id)s::uuid, %(action)s)
+                    """,
+                    row,
+                )
+                if action == "store":
+                    conn.execute(
+                        """
+                        UPDATE feed_items
+                        SET engagement = jsonb_set(
+                          COALESCE(engagement, '{}'::jsonb),
+                          '{store_count}',
+                          to_jsonb(COALESCE((engagement->>'store_count')::int, 0) + 1)
+                        )
+                        WHERE id = %s::uuid
+                        """,
+                        (item_id,),
+                    )
+                conn.commit()
         except Exception as e:
             log.warning("log_feedback failed: %s", e)
 
     def recent_seen_ids(self, user_id: str, limit: int = 50) -> set[str]:
-        if self._sb is None:
+        if self._dsn is None:
             ids = [
                 r["item_id"]
                 for r in reversed(self._impressions)
@@ -184,15 +381,18 @@ class FeedStore:
             ]
             return set(ids[:limit])
         try:
-            res = (
-                self._sb.table("impressions")
-                .select("item_id")
-                .eq("user_id", user_id)
-                .order("created_at", desc=True)
-                .limit(limit)
-                .execute()
-            )
-            return {r["item_id"] for r in (res.data or []) if r.get("item_id")}
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT item_id::text AS item_id
+                    FROM impressions
+                    WHERE user_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (user_id, limit),
+                ).fetchall()
+            return {r["item_id"] for r in rows if r.get("item_id")}
         except Exception:
             return set()
 
@@ -205,3 +405,9 @@ def get_store() -> FeedStore:
     if _store is None:
         _store = FeedStore()
     return _store
+
+
+def reset_store() -> None:
+    """Test helper."""
+    global _store
+    _store = None

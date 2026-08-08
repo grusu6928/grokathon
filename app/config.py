@@ -22,9 +22,7 @@ class Settings(BaseSettings):
     feeder_default_user: str = "local"
     log_level: str = "info"
 
-    supabase_url: Optional[str] = None
-    supabase_service_role_key: Optional[str] = None
-    # Direct Postgres (from shared .env DB_CONNECTION_STRING)
+    # Direct Postgres only (no Supabase service-role client)
     db_connection_string: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -41,7 +39,7 @@ class Settings(BaseSettings):
     )
     xai_base_url: str = "https://api.x.ai/v1"
 
-    # Voyage embeddings (replaces Cohere)
+    # Voyage embeddings
     voyage_api_key: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("VOYAGE_API_KEY"),
@@ -52,7 +50,6 @@ class Settings(BaseSettings):
     )
     embedding_dim: int = 1024
 
-    # Optional X API (future direct timeline; x_search uses xAI today)
     x_bearer_token: Optional[str] = None
     x_consumer_key: Optional[str] = None
     x_consumer_key_secret: Optional[str] = None
@@ -67,22 +64,21 @@ class Settings(BaseSettings):
     def fixture_mode(self) -> bool:
         if self.feeder_fixture_mode:
             return True
-        # Auto fixture if no external keys for a laptop-only demo
-        if not self.xai_api_key and not self.has_supabase and not self.db_connection_string:
+        if not self.xai_api_key and not self.has_postgres:
             return True
         return False
 
     @property
-    def has_supabase(self) -> bool:
-        return bool(self.supabase_url and self.supabase_service_role_key)
+    def has_postgres(self) -> bool:
+        return bool(self.db_connection_string and self.db_connection_string.strip())
 
     @property
     def has_voyage(self) -> bool:
         return bool(self.voyage_api_key)
 
-    # Back-compat name used in older call sites
     @property
     def has_cohere(self) -> bool:
+        """Deprecated alias — embeddings are Voyage."""
         return self.has_voyage
 
 
