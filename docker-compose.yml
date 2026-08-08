@@ -1,0 +1,27 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8787:8787"
+    env_file:
+      - .env
+    environment:
+      FEEDER_ROLE: api
+      FEEDER_FIXTURE_MODE: ${FEEDER_FIXTURE_MODE:-1}
+      PORT: "8787"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8787/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  worker:
+    build: .
+    env_file:
+      - .env
+    environment:
+      FEEDER_ROLE: worker
+      FEEDER_FIXTURE_MODE: ${FEEDER_FIXTURE_MODE:-1}
+    profiles:
+      - worker

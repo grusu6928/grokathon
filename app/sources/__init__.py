@@ -1,0 +1,27 @@
+"""Feeder content sources: catalog, X search, activity ingest."""
+
+from app.sources.activity import (
+    normalize_activity_item,
+    normalize_ingest_items,
+    normalize_ingest_payload,
+)
+from app.sources.catalog import (
+    content_hash,
+    load_fixture_catalog,
+    merge_candidates,
+    search_catalog,
+)
+from app.sources.x_search import build_search_query, search_x, search_x_sync
+
+__all__ = [
+    "build_search_query",
+    "search_x",
+    "search_x_sync",
+    "content_hash",
+    "search_catalog",
+    "load_fixture_catalog",
+    "merge_candidates",
+    "normalize_activity_item",
+    "normalize_ingest_items",
+    "normalize_ingest_payload",
+]
