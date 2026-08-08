@@ -10,6 +10,8 @@ becomes the actual app; delete the unused starters then.
 - OpenAI-compatible. Base URL `https://api.x.ai/v1`, `Authorization: Bearer $XAI_API_KEY`.
 - Default model: `grok-4.5` (general/agentic/coding/vision). `.env.example` has the vars.
 - Never print, log, or read `.env` contents into chat — hooks block this, don't work around them.
+- When unsure about a current library API (xAI endpoints, LiveKit, websockets),
+  query the context7 MCP tools (if available) instead of guessing from memory.
 
 ## Commands
 - Go: `cd starters/go && go run .`
