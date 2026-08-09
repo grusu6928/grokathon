@@ -182,7 +182,7 @@ def feed_query(
     # Rank — no compose CTA
     seen = store.recent_seen_ids(user_id)
 
-    slate_limit = max(1, min(int(body.limit or 5), 10))
+    slate_limit = max(1, min(int(body.limit or 10), 25))
     rank_ctx = RankContext(
         user_id=user_id,
         workspace_key=body.workspace_key,
