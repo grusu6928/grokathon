@@ -83,7 +83,7 @@ def health() -> HealthResponse:
     # fixture_mode = forced offline path; memory store is OK for live X/synth
     return HealthResponse(
         fixture_mode=settings.fixture_mode,
-        build="feeder-match-synth-v5b",
+        build="feeder-match-synth-v5c",
     )
 
 
@@ -377,10 +377,18 @@ def feed_query(
     result = run_pipeline(candidates, rank_ctx)
     items = [_public_item(it) for it in result.items if is_timeline_item(it)]
     # Pipeline/diversity can over-prune small carousels — pad back from the
-    # scored pool so the dock still gets a full batch (X + synth).
+    # scored pool so the dock still gets a full batch (prefer X, then synth).
     if len(items) < slate_limit:
         seen = {str(it.get("id")) for it in items}
-        for c in list(pool) + list(scored):
+        pad_src = list(pool) + list(scored)
+        # X first so we don't fill 5/5 with synth clones
+        pad_src.sort(
+            key=lambda c: (
+                0 if (c.get("kind") or c.get("source_type")) == "x_post" else 1,
+                -float(c.get("score") or 0),
+            )
+        )
+        for c in pad_src:
             if len(items) >= slate_limit:
                 break
             if not c or not is_timeline_item(c):
@@ -390,16 +398,44 @@ def feed_query(
                 continue
             items.append(_public_item(c))
             seen.add(cid)
-        if len(items) > len(result.items):
+        if len(items) > len(result.items or []):
             sources_used.append("slate_pad")
     items = items[:slate_limit]
-    # Prefer synth near the front when present
-    synth_i = next(
-        (i for i, it in enumerate(items) if (it.get("kind") or it.get("source_type")) == "synthetic_post"),
-        None,
-    )
-    if synth_i is not None and synth_i > 1:
-        items[1], items[synth_i] = items[synth_i], items[1]
+    # Keep ≥1 synth near front when present, but not the whole slate
+    synths = [
+        it
+        for it in items
+        if (it.get("kind") or it.get("source_type")) == "synthetic_post"
+    ]
+    xs = [
+        it
+        for it in items
+        if (it.get("kind") or it.get("source_type")) != "synthetic_post"
+    ]
+    if synths and xs:
+        # pattern: X, synth, X, X, … (or synth first if only one X)
+        mixed: list = []
+        si, xi = 0, 0
+        # lead with best X if available, else synth
+        if xs:
+            mixed.append(xs[0])
+            xi = 1
+        if synths:
+            mixed.append(synths[0])
+            si = 1
+        while len(mixed) < len(items):
+            if xi < len(xs):
+                mixed.append(xs[xi])
+                xi += 1
+            elif si < len(synths):
+                mixed.append(synths[si])
+                si += 1
+            else:
+                break
+        items = mixed[:slate_limit]
+    elif synths and not xs:
+        # all synth — still ok, keep them
+        pass
 
     # Ensure kind is set for TUI clients that prefer `kind` over `source_type`
     for it in items:
