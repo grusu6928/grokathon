@@ -763,9 +763,11 @@ class FeedStore:
             return set()
 
     def clear_catalog(self) -> dict[str, int]:
-        """Wipe feed_items (+ cascaded impressions/feedback). Safe reset.
+        """Wipe feed posts + related ranking/social noise for a clean run.
 
-        Does not drop schema. Use when catalog is poisoned by default-term noise.
+        Clears: feed_items, impressions/feedback (if present), query_fingerprints,
+        moments (bad embeddings / stale cohort). Keeps feeder_users + sessions.
+        Does not drop schema.
         """
         if self._dsn is None:
             n = len(self._mem)
@@ -773,20 +775,50 @@ class FeedStore:
             self._impressions.clear()
             self._feedback.clear()
             return {"feed_items": n, "mode": "memory"}
+        stats: dict[str, Any] = {"mode": "postgres"}
         try:
             with self.checkout() as conn:
-                # impressions/feedback cascade on feed_items delete
-                before = conn.execute("SELECT count(*) AS c FROM feed_items").fetchone()
-                n = int((before or {}).get("c") or 0)
-                conn.execute("DELETE FROM feed_items")
-                # leftover fingerprints are harmless but clear for a clean slate
-                try:
-                    conn.execute("DELETE FROM query_fingerprints")
-                except Exception:
-                    pass
-                conn.commit()
-            log.info("clear_catalog deleted feed_items=%s", n)
-            return {"feed_items": n, "mode": "postgres"}
+                def _table_exists(table: str) -> bool:
+                    row = conn.execute(
+                        """
+                        SELECT EXISTS (
+                          SELECT 1 FROM information_schema.tables
+                          WHERE table_schema = 'public' AND table_name = %s
+                        ) AS e
+                        """,
+                        (table,),
+                    ).fetchone()
+                    return bool(row and row.get("e"))
+
+                def _del(table: str) -> int:
+                    if not _table_exists(table):
+                        return -1  # missing
+                    row = conn.execute(f"SELECT count(*) AS c FROM {table}").fetchone()
+                    n = int((row or {}).get("c") or 0)
+                    conn.execute(f"DELETE FROM {table}")
+                    return n
+
+                for table in (
+                    "feed_impressions",
+                    "impressions",
+                    "feed_feedback",
+                    "feedback",
+                    "feed_items",
+                    "query_fingerprints",
+                    "moments",
+                ):
+                    try:
+                        deleted = _del(table)
+                        if deleted >= 0:
+                            stats[table] = deleted
+                    except Exception as ex:
+                        log.warning("clear_catalog skip %s: %s", table, ex)
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+            log.info("clear_catalog %s", stats)
+            return stats  # type: ignore[return-value]
         except Exception as e:
             log.exception("clear_catalog failed")
             raise RuntimeError(f"clear_catalog failed: {e}") from e
