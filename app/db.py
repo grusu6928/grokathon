@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from app.config import Settings, get_settings
 from app.sources.catalog import content_hash, load_fixture_catalog
@@ -32,14 +33,50 @@ def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _normalize_dsn(dsn: str) -> str:
-    """Ensure sslmode=require for Supabase-style hosts when missing."""
+def _normalize_dsn(dsn: str, *, region: str | None = None, project_ref: str | None = None) -> str:
+    """Normalize DSN and rewrite Supabase *direct* (IPv6-only) hosts to the IPv4 pooler.
+
+    Direct:  postgresql://postgres:PASS@db.PROJECT.supabase.co:5432/postgres
+    Pooler:  postgresql://postgres.PROJECT:PASS@aws-0-REGION.pooler.supabase.com:5432/postgres
+
+    Session-mode pooler (port 5432) is preferred for migrations + psycopg.
+    """
+    from urllib.parse import quote_plus, unquote, urlparse, urlunparse
+
     dsn = dsn.strip()
-    if "sslmode=" in dsn:
+    u = urlparse(dsn)
+    host = (u.hostname or "").lower()
+
+    # Already on pooler — ensure sslmode
+    if "pooler.supabase.com" in host:
+        if "sslmode=" not in dsn:
+            dsn = dsn + ("&" if "?" in dsn else "?") + "sslmode=require"
         return dsn
-    if "supabase.co" in dsn or "amazonaws.com" in dsn:
-        sep = "&" if "?" in dsn else "?"
-        return f"{dsn}{sep}sslmode=require"
+
+    # Rewrite db.PROJECT.supabase.co → IPv4 pooler when region known
+    m = re.match(r"^db\.([a-z0-9]+)\.supabase\.co$", host or "")
+    if m:
+        ref = project_ref or m.group(1)
+        reg = region or os.environ.get("SUPABASE_REGION") or ""
+        if reg:
+            password = unquote(u.password or "")
+            user = f"postgres.{ref}"
+            # Session mode (5432) — works with prepared statements / DDL
+            port = 5432
+            new_host = f"aws-0-{reg}.pooler.supabase.com"
+            netloc = f"{user}:{quote_plus(password)}@{new_host}:{port}"
+            dsn = urlunparse(("postgresql", netloc, "/postgres", "", "sslmode=require", ""))
+            log.info("rewrote Supabase direct host to IPv4 pooler %s", new_host)
+            return dsn
+        else:
+            log.warning(
+                "Supabase direct host %s is IPv6-only; set SUPABASE_REGION "
+                "(e.g. ca-central-1) or paste the Session pooler URI from the dashboard",
+                host,
+            )
+
+    if "sslmode=" not in dsn and ("supabase.co" in dsn or "amazonaws.com" in dsn):
+        dsn = dsn + ("&" if "?" in dsn else "?") + "sslmode=require"
     return dsn
 
 
@@ -93,16 +130,26 @@ class FeedStore:
         )
         if use_pg:
             try:
-                self._dsn = _normalize_dsn(self.settings.db_connection_string or "")
+                region = getattr(self.settings, "supabase_region", None) or os.environ.get(
+                    "SUPABASE_REGION"
+                )
+                pref = getattr(self.settings, "supabase_project_ref", None) or os.environ.get(
+                    "SUPABASE_PROJECT_REF"
+                )
+                self._dsn = _normalize_dsn(
+                    self.settings.db_connection_string or "",
+                    region=region,
+                    project_ref=pref,
+                )
                 self._connect_and_prepare()
-                log.info("FeedStore: postgres connected")
+                log.info("FeedStore: postgres connected dsn_host=%s", _dsn_host(self._dsn))
                 return
             except Exception as e:
-                log.warning("postgres init failed, falling back to fixtures: %s", e)
+                log.warning("postgres init failed, falling back to memory catalog: %s", e)
                 self._dsn = None
 
         self._mem = [dict(x) for x in load_fixture_catalog()]
-        log.info("FeedStore: fixture/memory mode (%d items)", len(self._mem))
+        log.info("FeedStore: memory catalog mode (%d items)", len(self._mem))
 
     @property
     def using_memory(self) -> bool:
@@ -113,7 +160,14 @@ class FeedStore:
         from psycopg.rows import dict_row
 
         assert self._dsn
-        return psycopg.connect(self._dsn, row_factory=dict_row)
+        # prepare_threshold=None: safer with poolers (session still ok; txn mode needs it)
+        return psycopg.connect(
+            self._dsn,
+            row_factory=dict_row,
+            prepare_threshold=None,
+            connect_timeout=15,
+        )
+
 
     def _connect_and_prepare(self) -> None:
         """Open connection, ensure schema, seed if empty."""
@@ -143,6 +197,22 @@ class FeedStore:
                 conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             except Exception:
                 pass
+            # Relax legacy check so synthetic_post / user_post are allowed
+            try:
+                conn.execute(
+                    "ALTER TABLE feed_items DROP CONSTRAINT IF EXISTS feed_items_source_type_check"
+                )
+                conn.execute(
+                    """
+                    ALTER TABLE feed_items ADD CONSTRAINT feed_items_source_type_check
+                    CHECK (source_type = ANY (ARRAY[
+                      'x_post','synthetic_post','user_post',
+                      'digest','explainer_video','voice_brief','activity','compose_cta'
+                    ]))
+                    """
+                )
+            except Exception as e:
+                log.warning("source_type constraint update skipped: %s", e)
             return
         sql_path = next((p for p in _SCHEMA_CANDIDATES if p.is_file()), None)
         if not sql_path:
@@ -395,6 +465,14 @@ class FeedStore:
             return {r["item_id"] for r in rows if r.get("item_id")}
         except Exception:
             return set()
+
+
+
+def _dsn_host(dsn: str) -> str:
+    from urllib.parse import urlparse
+
+    return urlparse(dsn).hostname or "?"
+
 
 
 _store: FeedStore | None = None

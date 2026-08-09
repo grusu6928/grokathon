@@ -22,7 +22,9 @@ class Settings(BaseSettings):
     feeder_default_user: str = "local"
     log_level: str = "info"
 
-    # Direct Postgres only (no Supabase service-role client)
+    # Direct Postgres / Supabase pooler (no service-role client).
+    # Prefer Session pooler URI (IPv4): aws-0-REGION.pooler.supabase.com:5432
+    # Direct db.PROJECT.supabase.co is IPv6-only on many plans.
     db_connection_string: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -30,6 +32,14 @@ class Settings(BaseSettings):
             "DATABASE_URL",
             "POSTGRES_URL",
         ),
+    )
+    supabase_region: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("SUPABASE_REGION"),
+    )
+    supabase_project_ref: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("SUPABASE_PROJECT_REF"),
     )
 
     # xAI — accept SPCXAI_API_KEY alias from shared hackathon .env

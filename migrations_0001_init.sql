@@ -11,8 +11,9 @@ create table if not exists feed_items (
   author_id text,
   workspace_key text,
   source_type text not null check (source_type in (
-    'x_post', 'digest', 'explainer_video', 'voice_brief',
-    'activity', 'user_post', 'compose_cta'
+    'x_post', 'synthetic_post', 'user_post',
+    'digest', 'explainer_video', 'voice_brief',
+    'activity', 'compose_cta'
   )),
   title text not null,
   body_md text not null default '',
