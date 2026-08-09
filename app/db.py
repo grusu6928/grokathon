@@ -30,8 +30,9 @@ from app.sources.catalog import content_hash, load_fixture_catalog
 
 log = logging.getLogger("feeder.db")
 
-# Supabase free/pro session pooler is tiny — keep our side tiny too.
-_POOL_SIZE = max(1, min(int(os.environ.get("FEEDER_DB_POOL_SIZE", "4")), 10))
+# App-side pool. Was 4 and leaked slots on error → permanent Empty after a few fails.
+_POOL_SIZE = max(2, min(int(os.environ.get("FEEDER_DB_POOL_SIZE", "8")), 20))
+_POOL_GET_TIMEOUT_S = float(os.environ.get("FEEDER_DB_POOL_TIMEOUT_S", "8"))
 _TOUCH_DEBOUNCE_S = float(os.environ.get("FEEDER_TOUCH_DEBOUNCE_S", "20"))
 
 _SCHEMA_CANDIDATES = [
@@ -112,16 +113,25 @@ def _normalize_dsn(dsn: str, *, region: str | None = None, project_ref: str | No
 
 
 class _ConnPool:
-    """Tiny blocking connection pool (no extra deps)."""
+    """Tiny blocking connection pool (no extra deps).
 
-    def __init__(self, factory, *, maxsize: int = 4) -> None:
+    Critical: every borrowed conn must either return via put() or discard()
+    so _created never leaks. A leak of all slots → permanent queue.Empty
+    (logged as blank ``failed: ``) until process restart.
+    """
+
+    def __init__(self, factory, *, maxsize: int = 8) -> None:
         self._factory = factory
         self._max = max(1, maxsize)
         self._q: Queue = Queue(maxsize=self._max)
         self._created = 0
         self._lock = threading.Lock()
 
-    def get(self, timeout: float = 20.0):
+    def stats(self) -> str:
+        with self._lock:
+            return f"created={self._created}/{self._max} idle={self._q.qsize()}"
+
+    def get(self, timeout: float = 8.0):
         try:
             return self._q.get_nowait()
         except Empty:
@@ -134,42 +144,47 @@ class _ConnPool:
                 except Exception:
                     self._created -= 1
                     raise
-        return self._q.get(timeout=timeout)
+        try:
+            return self._q.get(timeout=timeout)
+        except Empty as e:
+            # Re-raise with context — bare Empty has empty str(e)
+            raise TimeoutError(
+                f"db pool exhausted ({self.stats()}) wait>{timeout}s"
+            ) from e
+
+    def discard(self, conn) -> None:
+        """Conn is dead — close and free a slot (must not leak _created)."""
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        with self._lock:
+            self._created = max(0, self._created - 1)
 
     def put(self, conn) -> None:
         if conn is None:
             return
         try:
-            if getattr(conn, "closed", False):
-                with self._lock:
-                    self._created = max(0, self._created - 1)
-                return
-            # Drop broken / mid-transaction connections
-            try:
-                conn.rollback()  # ensure IDLE before reuse (no-op if already idle)
-            except Exception:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                with self._lock:
-                    self._created = max(0, self._created - 1)
-                return
+            closed = bool(getattr(conn, "closed", False))
+        except Exception:
+            closed = True
+        if closed:
+            # Already closed elsewhere — still free the slot
+            with self._lock:
+                self._created = max(0, self._created - 1)
+            return
+        try:
+            conn.rollback()  # ensure IDLE before reuse
+        except Exception:
+            self.discard(conn)
+            return
+        try:
             self._q.put_nowait(conn)
         except Full:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            with self._lock:
-                self._created = max(0, self._created - 1)
+            self.discard(conn)
         except Exception:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            with self._lock:
-                self._created = max(0, self._created - 1)
+            self.discard(conn)
 
     def closeall(self) -> None:
         while True:
@@ -361,7 +376,7 @@ class FeedStore:
 
     @contextmanager
     def checkout(self) -> Iterator[Any]:
-        """Borrow a pooled connection; always return it (or drop if dead)."""
+        """Borrow a pooled connection; always put() or discard() — never leak slots."""
         if self._pool is None:
             conn = self._new_conn()
             try:
@@ -380,7 +395,8 @@ class FeedStore:
                     pass
             return
 
-        conn = self._pool.get(timeout=20.0)
+        conn = self._pool.get(timeout=_POOL_GET_TIMEOUT_S)
+        dead = False
         try:
             yield conn
             try:
@@ -392,19 +408,17 @@ class FeedStore:
                     pass
                 raise
         except Exception:
+            dead = True
             try:
                 conn.rollback()
             except Exception:
                 pass
-            # Don't reuse a broken conn
-            try:
-                conn.close()
-            except Exception:
-                pass
-            conn = None
             raise
         finally:
-            if conn is not None:
+            if dead:
+                # Free slot — old code closed without decrementing _created (leak)
+                self._pool.discard(conn)
+            else:
                 self._pool.put(conn)
 
     def _connect_and_prepare(self) -> None:
@@ -546,7 +560,13 @@ class FeedStore:
                 ).fetchall()
             return [_row_to_item(dict(r)) for r in rows]
         except Exception as e:
-            log.warning("list_catalog failed: %s", e)
+            pool_s = self._pool.stats() if self._pool else "nopool"
+            log.warning(
+                "list_catalog failed: %s: %s [%s]",
+                type(e).__name__,
+                e or repr(e),
+                pool_s,
+            )
             if not self._mem:
                 self._mem = [dict(x) for x in load_fixture_catalog()]
             return list(self._mem)[:limit]
@@ -650,7 +670,7 @@ class FeedStore:
                         "engagement": Jsonb(row.get("engagement") or {}),
                     },
                 ).fetchone()
-                conn.commit()
+                # commit handled by checkout()
             data = _row_to_item(dict(result)) if result else row
             if score is not None:
                 data["score"] = score
@@ -658,7 +678,13 @@ class FeedStore:
                 data["reason_chips"] = chips
             return data
         except Exception as e:
-            log.warning("upsert_item failed: %s", e)
+            pool_s = self._pool.stats() if self._pool else "nopool"
+            log.warning(
+                "upsert_item failed: %s: %s [%s]",
+                type(e).__name__,
+                e or repr(e),
+                pool_s,
+            )
             self._mem.insert(0, row)
             return row
 
@@ -927,7 +953,13 @@ class FeedStore:
                 )
                 return (res.rowcount or 0) > 0
         except Exception as e:
-            log.warning("touch_session failed: %s", e)
+            pool_s = self._pool.stats() if self._pool else "nopool"
+            log.warning(
+                "touch_session failed: %s: %s [%s]",
+                type(e).__name__,
+                e or repr(e),
+                pool_s,
+            )
             return False
 
     def get_user_prefs(self, user_id: str) -> dict[str, Any]:

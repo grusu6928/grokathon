@@ -83,7 +83,7 @@ def health() -> HealthResponse:
     # fixture_mode = forced offline path; memory store is OK for live X/synth
     return HealthResponse(
         fixture_mode=settings.fixture_mode,
-        build="feeder-match-synth-v5c",
+        build="feeder-pool-leak-fix-v6",
     )
 
 
