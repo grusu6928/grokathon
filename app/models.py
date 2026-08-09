@@ -93,3 +93,5 @@ class HealthResponse(BaseModel):
     service: str = "feeder"
     version: str = "0.1.0"
     fixture_mode: bool = False
+    # Proves which build is live (jams mashups lack this + sessions).
+    build: str = "feeder-social-01b0a4d"

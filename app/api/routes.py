@@ -74,7 +74,10 @@ def _public_item(item: dict[str, Any]) -> dict[str, Any]:
 def health() -> HealthResponse:
     settings = get_settings()
     # fixture_mode = forced offline path; memory store is OK for live X/synth
-    return HealthResponse(fixture_mode=settings.fixture_mode)
+    return HealthResponse(
+        fixture_mode=settings.fixture_mode,
+        build="feeder-social-v2",
+    )
 
 
 @router.post("/v1/sessions", response_model=SessionResponse)
