@@ -87,7 +87,7 @@ def _vec_literal(emb: list[float] | None) -> str | None:
 
 
 def _row_to_item(row: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a DB row into a FeedItem-shaped dict."""
+    """Normalize a DB row into a FeedItem-shaped dict for the TUI/API."""
     out = dict(row)
     # psycopg may return datetime
     ca = out.get("created_at")
@@ -108,9 +108,82 @@ def _row_to_item(row: dict[str, Any]) -> dict[str, Any]:
             out["embedding"] = json.loads(emb)
         except json.JSONDecodeError:
             out["embedding"] = None
-    prov = out.get("provenance") or {}
+
+    prov = out.get("provenance") if isinstance(out.get("provenance"), dict) else {}
     if "ai_generated" not in out:
-        out["ai_generated"] = bool(prov.get("ai_generated")) if isinstance(prov, dict) else False
+        out["ai_generated"] = bool(prov.get("ai_generated"))
+
+    # Reconstruct fields the narrow DB schema does not store as columns.
+    st = out.get("source_type") or "x_post"
+    out.setdefault("kind", st)
+    body = out.get("body_md") or out.get("title") or ""
+    out.setdefault("text", body)
+
+    # author — packed into provenance on upsert, else derive from author_id
+    author = out.get("author") if isinstance(out.get("author"), dict) else None
+    if not author:
+        packed = prov.get("author") if isinstance(prov.get("author"), dict) else {}
+        handle = (
+            (packed.get("handle") or "")
+            or str(prov.get("author_handle") or "").lstrip("@")
+            or str(out.get("author_id") or "user").removeprefix("x:")
+        )
+        out["author"] = {
+            "handle": handle.lstrip("@"),
+            "display_name": packed.get("display_name") or handle.lstrip("@"),
+            "avatar_url": packed.get("avatar_url") or prov.get("avatar_url"),
+            "verified": bool(packed.get("verified")),
+        }
+
+    # x meta — packed or rebuilt from provenance urls / x_post_id
+    xmeta = out.get("x") if isinstance(out.get("x"), dict) else None
+    if not xmeta or not (xmeta.get("url") or xmeta.get("post_id")):
+        packed_x = prov.get("x") if isinstance(prov.get("x"), dict) else {}
+        pid = packed_x.get("post_id") or prov.get("x_post_id")
+        url = packed_x.get("url")
+        if not url:
+            urls = prov.get("urls") or []
+            url = urls[0] if urls else None
+        if not url and pid:
+            handle = (out.get("author") or {}).get("handle") or "i"
+            url = f"https://x.com/{handle}/status/{pid}"
+        out["x"] = {"post_id": pid, "url": url}
+
+    # media: prefer list shape for TUI
+    media = out.get("media")
+    if isinstance(media, list):
+        out["media"] = media
+    elif isinstance(media, dict):
+        if media.get("kind") == "list" and isinstance(media.get("items"), list):
+            out["media"] = media["items"]
+        elif media.get("items") and isinstance(media["items"], list):
+            out["media"] = media["items"]
+        elif media.get("kind") and media.get("kind") not in ("none", "list"):
+            out["media"] = [media]
+        else:
+            pm = prov.get("media")
+            out["media"] = pm if isinstance(pm, list) else []
+    elif media is None:
+        pm = prov.get("media")
+        out["media"] = pm if isinstance(pm, list) else []
+    else:
+        out["media"] = []
+
+    # reason chips
+    if not out.get("reason_chips"):
+        chips = []
+        if st == "x_post":
+            chips.append("From X")
+        elif st == "synthetic_post":
+            chips.append("AI")
+        elif st == "user_post":
+            chips.append("Shared post")
+        out["reason_chips"] = chips
+        feed = out.get("feed") if isinstance(out.get("feed"), dict) else {}
+        feed = dict(feed)
+        feed.setdefault("reason_chips", list(chips))
+        out["feed"] = feed
+
     return out
 
 
@@ -294,6 +367,33 @@ class FeedStore:
         score = row.pop("score", None)
         chips = row.pop("reason_chips", None)
         row.pop("store_count", None)
+
+        # Pack author / x / media list into provenance so round-trips survive
+        # the narrow feed_items column set.
+        prov = dict(row.get("provenance") or {})
+        if isinstance(row.get("author"), dict):
+            prov["author"] = row["author"]
+            if row["author"].get("handle"):
+                prov.setdefault("author_handle", f"@{row['author']['handle'].lstrip('@')}")
+            if row["author"].get("avatar_url"):
+                prov.setdefault("avatar_url", row["author"]["avatar_url"])
+        if isinstance(row.get("x"), dict):
+            prov["x"] = row["x"]
+            if row["x"].get("post_id"):
+                prov.setdefault("x_post_id", row["x"]["post_id"])
+            if row["x"].get("url"):
+                urls = list(prov.get("urls") or [])
+                if row["x"]["url"] not in urls:
+                    urls.insert(0, row["x"]["url"])
+                prov["urls"] = urls
+        media = row.get("media")
+        if isinstance(media, list) and media:
+            prov["media"] = media
+            # DB column is jsonb object historically — store list under items
+            row["media"] = {"kind": "list", "items": media}
+        elif isinstance(media, dict) and media.get("kind") not in (None, "none", ""):
+            prov.setdefault("media", [media])
+        row["provenance"] = prov
 
         if self._dsn is None:
             for existing in self._mem:

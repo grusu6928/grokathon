@@ -16,8 +16,9 @@ from app.sources.catalog import content_hash
 log = logging.getLogger("feeder.x_api")
 
 X_API = "https://api.x.com/2"
-TWEET_FIELDS = "created_at,public_metrics,author_id,entities"
+TWEET_FIELDS = "created_at,public_metrics,author_id,entities,attachments"
 USER_FIELDS = "username,name,verified,profile_image_url"
+MEDIA_FIELDS = "url,preview_image_url,type,width,height,duration_ms"
 
 
 def _now() -> str:
@@ -75,8 +76,9 @@ def fetch_x_posts(
                         "query": q[:512],
                         "max_results": 10,
                         "tweet.fields": TWEET_FIELDS,
-                        "expansions": "author_id",
+                        "expansions": "author_id,attachments.media_keys",
                         "user.fields": USER_FIELDS,
+                        "media.fields": MEDIA_FIELDS,
                     },
                 )
                 if r.status_code == 429:
@@ -90,10 +92,16 @@ def fetch_x_posts(
                 log.warning("X API request failed: %s", e)
                 continue
 
+            includes = data.get("includes") or {}
             users = {
                 u["id"]: u
-                for u in (data.get("includes") or {}).get("users") or []
+                for u in includes.get("users") or []
                 if isinstance(u, dict) and u.get("id")
+            }
+            media_by_key = {
+                m["media_key"]: m
+                for m in includes.get("media") or []
+                if isinstance(m, dict) and m.get("media_key")
             }
             n_term = 0
             for tw in data.get("data") or []:
@@ -109,6 +117,7 @@ def fetch_x_posts(
                     continue
                 metrics_raw = tw.get("public_metrics") or {}
                 url = f"https://x.com/{handle}/status/{pid}"
+                media_list = _tweet_media(tw, media_by_key)
                 post = make_x_post(
                     post_id=pid,
                     text=text,
@@ -125,6 +134,7 @@ def fetch_x_posts(
                     verified=bool(author.get("verified")),
                     avatar_url=author.get("profile_image_url"),
                     search_terms=[term],
+                    media=media_list,
                 )
                 out.append(post)
                 n_term += 1
@@ -132,6 +142,40 @@ def fetch_x_posts(
                     break
             log.info("X term %r -> %d posts", term, n_term)
     log.info("X API total %d posts for %d terms", len(out), len(search_terms))
+    return out
+
+
+def _tweet_media(tw: dict[str, Any], media_by_key: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Map X API media includes onto Feeder media objects."""
+    keys = ((tw.get("attachments") or {}).get("media_keys")) or []
+    out: list[dict[str, Any]] = []
+    for key in keys:
+        m = media_by_key.get(key) or {}
+        mtype = (m.get("type") or "photo").lower()
+        if mtype in ("photo", "animated_gif"):
+            kind = "image"
+        elif mtype == "video":
+            kind = "video"
+        else:
+            kind = mtype or "image"
+        url = m.get("url") or m.get("preview_image_url")
+        if not url:
+            continue
+        duration_s = None
+        if m.get("duration_ms"):
+            try:
+                duration_s = float(m["duration_ms"]) / 1000.0
+            except (TypeError, ValueError):
+                duration_s = None
+        out.append(
+            {
+                "kind": kind,
+                "url": url,
+                "poster_url": m.get("preview_image_url") or url,
+                "duration_s": duration_s,
+                "mime": None,
+            }
+        )
     return out
 
 
@@ -148,9 +192,11 @@ def make_x_post(
     avatar_url: str | None = None,
     search_terms: list[str] | None = None,
     topic_key: str | None = None,
+    media: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     handle = handle.lstrip("@")
     h = content_hash(text, handle + post_id)
+    media_list = list(media or [])
     return {
         "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"x:{post_id}")),
         "kind": "x_post",
@@ -165,14 +211,14 @@ def make_x_post(
         "title": text.split("\n", 1)[0][:120],
         "body_md": text,
         "created_at": created_at,
-        "media": [],
+        "media": media_list,
         "metrics": {
             "replies": int(metrics.get("replies") or 0),
             "reposts": int(metrics.get("reposts") or 0),
             "likes": int(metrics.get("likes") or 0),
             "views": metrics.get("views"),
         },
-        "x": {"post_id": post_id, "url": url},
+        "x": {"post_id": str(post_id), "url": url},
         "ai": {"generated": False, "model": None},
         "ai_generated": False,
         "feed": {
@@ -191,7 +237,16 @@ def make_x_post(
         "provenance": {
             "ai_generated": False,
             "urls": [url],
-            "x_post_id": post_id,
+            "x_post_id": str(post_id),
             "author_handle": f"@{handle}",
+            "author": {
+                "handle": handle,
+                "display_name": display_name,
+                "avatar_url": avatar_url,
+                "verified": verified,
+            },
+            "x": {"post_id": str(post_id), "url": url},
+            "media": media_list,
+            "avatar_url": avatar_url,
         },
     }

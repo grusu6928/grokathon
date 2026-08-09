@@ -63,10 +63,20 @@ def stage_hydrate(items: Sequence[FeedItemDict]) -> list[FeedItemDict]:
     out: list[FeedItemDict] = []
     for raw in items:
         it: FeedItemDict = copy.deepcopy(raw)  # type: ignore[assignment]
-        if it.get("media") is None:
-            it["media"] = {"kind": "none"}
-        elif isinstance(it["media"], dict) and not it["media"].get("kind"):
-            it["media"]["kind"] = "none"
+        media = it.get("media")
+        if media is None:
+            # recover from provenance.media if present
+            prov = it.get("provenance") if isinstance(it.get("provenance"), dict) else {}
+            pm = prov.get("media")
+            it["media"] = pm if isinstance(pm, list) else []
+        elif isinstance(media, dict):
+            if media.get("kind") == "list" and isinstance(media.get("items"), list):
+                it["media"] = media["items"]
+            elif not media.get("kind") or media.get("kind") == "none":
+                prov = it.get("provenance") if isinstance(it.get("provenance"), dict) else {}
+                pm = prov.get("media")
+                it["media"] = pm if isinstance(pm, list) else []
+            # else keep single media dict — TUI accepts object or list
         if it.get("quality_score") is None:
             # mild heuristic: longer structured body → slightly higher
             body = str(it.get("body_md") or "")
