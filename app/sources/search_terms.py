@@ -138,3 +138,48 @@ def curate_search_terms(
             "database indexing",
         ]
     return terms[:limit]
+
+
+def expand_query_variants(term: str) -> list[str]:
+    """Produce alternate X search phrasings for multi-param fanout.
+
+    Keeps queries operator-safe (no bare colons). Used by mixer.build_query_pack.
+    """
+    t = _clean_phrase(term)
+    if not t:
+        return []
+    words = t.split()
+    out: list[str] = []
+    # Shorter core (first 2–3 tokens)
+    if len(words) >= 3:
+        out.append(" ".join(words[:2]))
+        out.append(" ".join(words[:3]))
+    elif len(words) == 2:
+        out.append(words[0])
+    # Dev-flavored expansions
+    core = " ".join(words[:3]) if words else t
+    suffixes = [
+        "debugging",
+        "best practices",
+        "performance",
+        "tutorial",
+        "open source",
+    ]
+    for sfx in suffixes:
+        # Avoid "foo debugging debugging"
+        if sfx.lower() in core.lower():
+            continue
+        out.append(f"{core} {sfx}")
+        if len(out) >= 4:
+            break
+    # Dedup
+    seen: set[str] = set()
+    uniq: list[str] = []
+    base_l = t.lower()
+    for p in out:
+        key = p.lower().strip()
+        if not key or key == base_l or key in seen or len(key) < 3:
+            continue
+        seen.add(key)
+        uniq.append(p[:80])
+    return uniq

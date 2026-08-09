@@ -243,6 +243,13 @@ def build_reason_chips(
         chips.append("From X")
     elif kind == "synthetic_post" or st == "synthetic_post":
         chips.append("AI")
+        prov = item.get("provenance") if isinstance(item.get("provenance"), dict) else {}
+        triggered = prov.get("triggered_by") or ""
+        viewer = getattr(ctx, "user_id", None) or ""
+        if triggered and viewer and str(triggered) != str(viewer):
+            tsim = components.get("task_sim", 0.0)
+            if tsim >= 0.25:
+                chips.insert(0, "Peer AI")
     elif kind == "user_post" or st == "user_post":
         chips.append("Shared post")
 

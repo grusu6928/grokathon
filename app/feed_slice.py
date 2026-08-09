@@ -61,6 +61,7 @@ def generate_feed_slice(
     *,
     workspace_key: str | None = None,
     synth: bool = True,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Materialize a *small* slate into the catalog. Safe to call from worker.
 
@@ -73,29 +74,29 @@ def generate_feed_slice(
     if not ctx:
         log.info("feed_slice skip — no user session context yet")
         return {"terms": [], "x_upserted": 0, "synth_upserted": 0, "skipped": True}
-    terms = curate_search_terms(ctx, usage)
+    terms = curate_search_terms(ctx, usage, limit=8)
     if not terms:
         log.info("feed_slice skip — no search terms from context")
         return {"terms": [], "x_upserted": 0, "synth_upserted": 0, "skipped": True}
-    # Prefer the freshest 3 terms only
-    terms = terms[:3]
+    # Multi-param: keep a wider pack for background materialization
+    terms = terms[:6]
     store = get_store()
     existing = store.list_catalog(limit=40)
 
-    x_posts = fetch_x_posts(terms, max_per_term=2)
+    x_posts = fetch_x_posts(terms, max_per_term=3)
     # Fallback: Grok x_search if X API empty
     if not x_posts:
         try:
             from app.sources.x_search import search_x_sync
 
-            raw = search_x_sync(ctx, limit=4)
+            raw = search_x_sync(ctx, limit=8)
             x_posts = [_legacy_to_post(r) for r in raw if r]
             x_posts = [p for p in x_posts if p]
         except Exception as e:
             log.warning("x_search fallback failed: %s", e)
 
-    # Hard cap total X upserts per tick
-    x_posts = x_posts[:4]
+    # Cap X upserts per tick (~half of fetch pool)
+    x_posts = x_posts[:10]
     x_n = 0
     for p in x_posts:
         p = _ensure_timeline(p)
@@ -114,17 +115,13 @@ def generate_feed_slice(
             seed_x_posts=x_posts[:2],
             existing_similar=existing,
             workspace_key=workspace_key,
+            triggered_by=user_id,
         )
         if post:
             store.upsert_item(post)
             synth_n = 1
 
-    log.info(
-        "feed_slice terms=%s x=%d synth=%d",
-        terms[:3],
-        x_n,
-        synth_n,
-    )
+    log.info("feed_slice user=%s terms=%s x=%d synth=%d", user_id, terms[:3], x_n, synth_n)
     return {"terms": terms, "x_upserted": x_n, "synth_upserted": synth_n}
 
 

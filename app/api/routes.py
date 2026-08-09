@@ -34,7 +34,14 @@ from app.sources import (
     search_catalog,
     search_x_sync,
 )
-from app.mixer import build_query_pack, fanout_x_search, merge_and_score  # new cohort mixer
+from app.mixer import (  # multi-search + LLM rerank
+    FETCH_POOL,
+    LOAD_TOP_K,
+    build_query_pack,
+    fanout_x_search,
+    llm_rerank,
+    merge_and_score,
+)
 from app.sources.catalog import content_hash, ensure_content_hash
 
 log = logging.getLogger("feeder.api")
@@ -76,7 +83,7 @@ def health() -> HealthResponse:
     # fixture_mode = forced offline path; memory store is OK for live X/synth
     return HealthResponse(
         fixture_mode=settings.fixture_mode,
-        build="feeder-social-v2",
+        build="feeder-imagine-rerank-v3",
     )
 
 
@@ -185,15 +192,23 @@ def feed_query(
     except Exception:
         pass
 
-    # 1. Multi-search: build diverse query pack from prompts (respects mutes later)
+    # 1. Multi-search: diverse query pack → fanout ~FETCH_POOL (default 20) X posts
     prefs = store.get_user_prefs(user_id)
     mutes = prefs.get("mutes", [])
     query_pack = build_query_pack(ctx, mutes)
-    x_candidates = fanout_x_search(query_pack, mutes, max_per=4)
-    for p in x_candidates[:8]:
+    x_candidates = fanout_x_search(
+        query_pack, mutes, max_per=4, pool_cap=FETCH_POOL
+    )
+    for p in x_candidates[:FETCH_POOL]:
         store.upsert_item(p)
     candidates = merge_candidates(candidates, x_candidates)
     sources_used.append("x_multi")
+    log.info(
+        "multi-search pack=%d x_fetched=%d pool=%d",
+        len(query_pack),
+        len(x_candidates),
+        FETCH_POOL,
+    )
 
     # 2. Catalog with min_sim, NO random fallback (per spec: empty -> only X or [])
     catalog_items = store.list_catalog(limit=200)
@@ -254,6 +269,7 @@ def feed_query(
                         ctx_copy,
                         workspace_key=ws,
                         synth=settings.feeder_enable_synth,
+                        user_id=user_id,
                     )
                     log.info("query-triggered gen %s", stats)
                 except Exception:
@@ -265,7 +281,7 @@ def feed_query(
         except Exception as e:
             log.warning("could not enqueue gen: %s", e)
 
-    # 4. Mixer scoring: hotness + task sim + mute penalty + boosts + diversity (no catalog_fallback per spec)
+    # 4. Mixer score → pool ~20 → LLM rerank → load top K (default 5)
     dismissed_ids = store.recent_seen_ids(user_id)  # reuse for dismiss
     boosts = prefs.get("boosts", [])
     scored = merge_and_score(
@@ -275,9 +291,21 @@ def feed_query(
         mutes=mutes,
         boosts=boosts,
         dismissed_ids=dismissed_ids,
+        viewer_id=user_id,
     )
-    # Final rank via pipeline for full features (diversity, chips)
-    slate_limit = max(1, min(int(body.limit or 10), 25))
+    scored = [c for c in scored if c and is_timeline_item(c)]
+    pool = scored[:FETCH_POOL]
+    slate_limit = max(1, min(int(body.limit or LOAD_TOP_K), 25))
+    if len(pool) > slate_limit:
+        pool = llm_rerank(
+            pool,
+            query_text=query_text or " ".join(query_pack[:4]),
+            top_k=slate_limit,
+            context=ctx,
+            viewer_id=user_id,
+        )
+        sources_used.append("llm_rerank")
+    # Final diversity pass via pipeline on the already-narrow slate
     rank_ctx = RankContext(
         user_id=user_id,
         workspace_key=body.workspace_key,
@@ -288,11 +316,11 @@ def feed_query(
         limit=slate_limit,
         include_compose_cta=False,
     )
-    candidates = [c for c in scored if is_timeline_item(c) or _ensure_timeline(c)]
-    candidates = [c for c in candidates if c and is_timeline_item(c)]
+    candidates = [c for c in pool if c and is_timeline_item(c)]
     # NO catalog_fallback: if empty after mixer, return only X/cohort or empty (per spec)
     result = run_pipeline(candidates, rank_ctx)
     items = [_public_item(it) for it in result.items if is_timeline_item(it)]
+    items = items[:slate_limit]
 
     # Ensure kind is set for TUI clients that prefer `kind` over `source_type`
     for it in items:
