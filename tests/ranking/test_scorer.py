@@ -45,10 +45,13 @@ def test_scoring_order_oauth_beats_unrelated(feed_items, oauth_ctx):
 
 
 def test_source_prior_boosts_x_post(feed_items, oauth_ctx):
+    from app.ranking.types import SOURCE_PRIORS
+
     scored = {s.id: s for s in score_candidates(feed_items, oauth_ctx)}
     x = scored["11111111-1111-1111-1111-111111111111"]
-    assert x.components["source_prior"] == 1.05
-    assert x.final_score == pytest_approx(x.raw_score * 1.05)
+    prior = SOURCE_PRIORS["x_post"]
+    assert x.components["source_prior"] == prior
+    assert x.final_score == pytest_approx(x.raw_score * prior)
 
 
 def test_seen_recently_penalty(feed_items, oauth_ctx):

@@ -264,24 +264,66 @@ def build_reason_chips(
     if (item.get("ai_generated") or ai.get("generated")) and "AI" not in chips and "AI-generated" not in chips:
         chips.append("AI")
 
-    # Matched: <topic fragment>
-    tsim = components.get("task_sim", 0.0)
-    topic = item.get("topic_key")
-    if tsim >= 0.25 and topic:
-        label = str(topic).replace("-", " ")
-        # prefer a query token if present
-        q_tokens = set(ctx.query_tokens) if ctx.query_tokens else tokenize(ctx.query_text)
-        topic_tokens = tokenize(label)
-        hit = sorted(q_tokens & topic_tokens)
-        if hit:
-            chips.append(f"Matched: {' '.join(hit[:3])}")
-        else:
-            chips.append(f"Matched: {label}")
-    elif tsim >= 0.4 and ctx.query_text:
-        # fall back to first meaningful query words
-        words = [w for w in ctx.query_text.split() if len(w) > 2][:3]
-        if words:
-            chips.append(f"Matched: {' '.join(words)}")
+    # Matched: prefer existing good chips / search terms / content phrase from query.
+    # Never invent short garbage like "LLM give" from post body or stopword scraps.
+    from app.sources.search_terms import (
+        content_phrase,
+        is_good_match_label,
+        match_label_from_context,
+    )
+
+    existing_matched = ""
+    for c in (item.get("reason_chips") or []) + (
+        (item.get("feed") or {}).get("reason_chips") or []
+        if isinstance(item.get("feed"), dict)
+        else []
+    ):
+        s = str(c)
+        if s.lower().startswith("matched:"):
+            existing_matched = s.split(":", 1)[-1].strip()
+            break
+
+    feed_terms = []
+    if isinstance(item.get("feed"), dict):
+        feed_terms = list(item["feed"].get("search_terms") or [])
+    feed_terms = feed_terms or list(item.get("search_terms") or [])
+
+    label = ""
+    if existing_matched and is_good_match_label(existing_matched):
+        label = existing_matched
+    else:
+        for t in feed_terms:
+            if is_good_match_label(str(t)):
+                label = str(t).strip()
+                break
+    if not label:
+        # Content phrase from the live query (not first 3 raw words)
+        label = match_label_from_context(
+            {"recent_prompts": [ctx.query_text] if ctx.query_text else []},
+            fallback_terms=feed_terms,
+        )
+    if not label and item.get("topic_key"):
+        tk = str(item.get("topic_key")).replace("-", " ")
+        if is_good_match_label(tk):
+            label = tk
+    if not label and ctx.query_text:
+        label = content_phrase(ctx.query_text, max_words=5)
+
+    tsim = float(components.get("task_sim", 0.0) or 0.0)
+    # Always attach a good match label when we have one; soft threshold for weak sim
+    if label and is_good_match_label(label) and (tsim >= 0.12 or feed_terms or existing_matched):
+        chips.append(f"Matched: {label[:56]}")
+
+    # Preserve Imagine / LLM rank / pack chips from upstream
+    for c in item.get("reason_chips") or []:
+        s = str(c)
+        sl = s.lower()
+        if sl.startswith("matched:"):
+            continue
+        if s in ("From X", "AI", "AI post", "Peer AI", "Shared post", "You"):
+            continue
+        if s not in chips:
+            chips.append(s)
 
     store_n = item.get("store_count")
     if isinstance(store_n, int) and store_n >= 2:

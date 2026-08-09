@@ -83,7 +83,7 @@ def health() -> HealthResponse:
     # fixture_mode = forced offline path; memory store is OK for live X/synth
     return HealthResponse(
         fixture_mode=settings.fixture_mode,
-        build="feeder-pool-fix-v4",
+        build="feeder-match-synth-v5",
     )
 
 
@@ -252,8 +252,52 @@ def feed_query(
     # Legacy single-term X kept for compat but de-emphasized (multi-search dominates)
     # Removed duplicate fanout to avoid over-fetch; mixer already did diverse X.
 
-    # Async gen with *this* context so catalog catches up for the next refresh.
+    # Sync synth so THIS response includes an AI post (async was too late for carousel).
     synth_enqueued = False
+    if settings.feeder_enable_synth and not settings.fixture_mode:
+        try:
+            from app.synth.generate_post import generate_post
+            from app.sources.search_terms import match_label_from_context
+
+            label = match_label_from_context(ctx, fallback_terms=query_pack) or (
+                query_pack[0] if query_pack else "coding"
+            )
+            synth_terms = list(dict.fromkeys([label] + list(query_pack[:4])))
+            existing = [
+                c
+                for c in candidates
+                if (c.get("kind") or c.get("source_type")) == "synthetic_post"
+            ][:12]
+            post = generate_post(
+                synth_terms,
+                seed_x_posts=x_candidates[:3],
+                existing_similar=existing or store.list_catalog(limit=30),
+                workspace_key=body.workspace_key,
+                triggered_by=user_id,
+                with_media=False,  # fast path; Imagine fills in on bg tick
+            )
+            if post:
+                # Strong match chip from the real user intent
+                chips = list(post.get("reason_chips") or [])
+                mchip = f"Matched: {label[:56]}"
+                chips = [c for c in chips if not str(c).lower().startswith("matched:")]
+                chips.insert(0, "AI post")
+                if "AI" not in chips:
+                    chips.append("AI")
+                chips.append(mchip)
+                post["reason_chips"] = chips
+                feed = post.setdefault("feed", {})
+                feed["reason_chips"] = list(chips)
+                feed["search_terms"] = synth_terms
+                store.upsert_item(post)
+                candidates = merge_candidates(candidates, [post])
+                sources_used.append("synth_sync")
+                log.info("sync synth id=%s label=%s", post.get("id"), label)
+            synth_enqueued = True
+        except Exception as e:
+            log.warning("sync synth failed: %s", e)
+
+    # Background: X fill + Imagine media for synth (next refresh gets images)
     if not settings.fixture_mode:
         try:
             import threading
@@ -276,7 +320,6 @@ def feed_query(
                     log.exception("query-triggered gen failed")
 
             threading.Thread(target=_bg, name="feeder-query-gen", daemon=True).start()
-            synth_enqueued = True
             sources_used.append("gen_async")
         except Exception as e:
             log.warning("could not enqueue gen: %s", e)
@@ -305,6 +348,19 @@ def feed_query(
             viewer_id=user_id,
         )
         sources_used.append("llm_rerank")
+    # Hard guarantee: at least one synth in the dock pool when any exist
+    def _is_synth_item(c: dict) -> bool:
+        return (c.get("kind") or c.get("source_type")) == "synthetic_post"
+
+    if not any(_is_synth_item(c) for c in pool):
+        for c in scored:
+            if _is_synth_item(c):
+                if len(pool) >= slate_limit and pool:
+                    pool[-1] = c
+                else:
+                    pool.append(c)
+                sources_used.append("synth_guarantee")
+                break
     # Final diversity pass via pipeline on the already-narrow slate
     rank_ctx = RankContext(
         user_id=user_id,

@@ -21,7 +21,10 @@ from app.ranking.types import SYNTH_SOURCE_TYPES, ScoredCandidate
 # ---------------------------------------------------------------------------
 # Slate knobs
 # ---------------------------------------------------------------------------
-MAX_SYNTH_FRACTION = 0.40
+# Allow up to half the slate to be synth so AI posts stay visible in small carousels.
+MAX_SYNTH_FRACTION = 0.50
+# Always try to keep at least this many synth items when the pool has any.
+MIN_SYNTH_IN_SLATE = 1
 MAX_VIDEO_TOP10 = 2
 MAX_VOICE_TOP10 = 1
 ADJACENT_NEAR_DUPE_COS = 0.90
@@ -214,20 +217,65 @@ def enforce_synth_fraction(
     *,
     target_k=None,
 ) -> list[ScoredCandidate]:
-    """Drop lowest-score pure-synth items until slate ≤ 40% synth."""
+    """Drop lowest-score pure-synth items until slate ≤ MAX_SYNTH_FRACTION."""
     if not slate:
         return slate
     out = list(slate)
     while out:
         n = len(out)
         synth_idx = [i for i, s in enumerate(out) if _is_synth(s)]
-        max_allowed = _synth_cap(n)
+        max_allowed = max(_synth_cap(n), MIN_SYNTH_IN_SLATE if any(_is_synth(s) for s in out) else 0)
+        # Never drop below 1 synth if slate still has room and we started with synth
         if len(synth_idx) <= max_allowed:
             break
-        # drop lowest final_score synth
+        if len(synth_idx) <= MIN_SYNTH_IN_SLATE:
+            break
         worst_i = min(synth_idx, key=lambda i: (out[i].final_score, out[i].id))
         out.pop(worst_i)
     return out
+
+
+def ensure_synth_representation(
+    slate: list[ScoredCandidate],
+    pool: Sequence[ScoredCandidate],
+    *,
+    target_k: int,
+    min_n: int = MIN_SYNTH_IN_SLATE,
+) -> list[ScoredCandidate]:
+    """Guarantee ≥min_n synthetic_post when the pool has any (carousel needs AI posts)."""
+    if min_n <= 0:
+        return slate
+    have = sum(1 for s in slate if _is_synth(s))
+    if have >= min_n:
+        return slate
+    synth_pool = [c for c in pool if _is_synth(c)]
+    if not synth_pool:
+        return slate
+    synth_pool.sort(key=lambda c: -c.final_score)
+    out = list(slate)
+    seen = {c.id for c in out}
+    for s in synth_pool:
+        if have >= min_n:
+            break
+        if s.id in seen:
+            continue
+        if len(out) < target_k:
+            out.append(s)
+        else:
+            # Replace lowest-score non-synth if possible
+            non = [(i, c) for i, c in enumerate(out) if not _is_synth(c)]
+            if not non:
+                break
+            worst_i = min(non, key=lambda ic: (ic[1].final_score, ic[1].id))[0]
+            out[worst_i] = s
+        seen.add(s.id)
+        have += 1
+    # Prefer showing at least one synth near the top (pos 0 or 1)
+    synth_idxs = [i for i, c in enumerate(out) if _is_synth(c)]
+    if synth_idxs and synth_idxs[0] > 1:
+        i = synth_idxs[0]
+        out[1], out[i] = out[i], out[1]
+    return out[:target_k]
 
 
 def select_diverse_slate(
@@ -280,9 +328,11 @@ def select_diverse_slate(
         slate.append(chosen)
 
     slate = ensure_x_post_representation(slate, scored, target_k=k)
+    slate = ensure_synth_representation(slate, scored, target_k=k)
     slate = enforce_synth_fraction(slate)
-    # X-post guarantee may need a second pass if synth trim removed everything around it
+    # Guarantees may need a second pass after fraction trim
     slate = ensure_x_post_representation(slate, scored, target_k=len(slate) or k)
+    slate = ensure_synth_representation(slate, scored, target_k=len(slate) or k)
     slate = enforce_synth_fraction(slate)
     return slate
 

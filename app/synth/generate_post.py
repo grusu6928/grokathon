@@ -67,8 +67,12 @@ def generate_post(
     existing_similar: list[dict[str, Any]] | None = None,
     workspace_key: str | None = None,
     triggered_by: str | None = None,
+    with_media: bool = True,
 ) -> dict[str, Any] | None:
-    """Return one synthetic_post or None if skipped/failed quality."""
+    """Return one synthetic_post or None if skipped/failed quality.
+
+    with_media=False skips Imagine (fast path for sync query injection).
+    """
     terms = [t for t in search_terms if t and t.strip()]
     if not terms:
         return None
@@ -109,7 +113,7 @@ def generate_post(
         return None
 
     # Attach Imagine media (image default; video when FEEDER_SYNTH_VIDEO=1)
-    if _imagine_enabled() and not _fixture_mode():
+    if with_media and _imagine_enabled() and not _fixture_mode():
         try:
             from app.synth import imagine
 

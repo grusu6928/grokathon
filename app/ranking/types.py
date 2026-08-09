@@ -22,8 +22,8 @@ TIMELINE_KINDS = frozenset({"x_post", "synthetic_post", "user_post"})
 SYNTH_SOURCE_TYPES = frozenset({"synthetic_post"})
 
 SOURCE_PRIORS: Dict[str, float] = {
-    "x_post": 1.05,
-    "synthetic_post": 1.00,
+    "x_post": 1.02,
+    "synthetic_post": 1.08,  # keep AI posts competitive in small carousels
     "user_post": 1.00,
 }
 

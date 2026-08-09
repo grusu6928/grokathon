@@ -104,9 +104,13 @@ def fanout_x_search(
                 chips = list(p.get("reason_chips") or feed.get("reason_chips") or [])
                 if "From X" not in chips:
                     chips.insert(0, "From X")
-                pack_chip = f"Matched: {term[:40]}"
-                if pack_chip not in chips:
-                    chips.append(pack_chip)
+                from app.sources.search_terms import is_good_match_label
+
+                label = term.strip()[:48]
+                if is_good_match_label(label):
+                    pack_chip = f"Matched: {label}"
+                    if pack_chip not in chips:
+                        chips.append(pack_chip)
                 p["reason_chips"] = chips
                 feed["reason_chips"] = chips
                 all_posts.append(p)
@@ -203,12 +207,14 @@ Candidates (JSON):
 {json.dumps(cards, ensure_ascii=False)[:12000]}
 
 Pick the best {k} posts a sharp engineer would want next, ordered best-first.
-Prefer: concrete technical signal, match to session terms, real X over fluff,
+Prefer: concrete technical signal, match to session terms,
 diversity of angles (not 5 near-dupes).
-Peer multiplayer: when peer_ai=true (synthetic post triggered by another coder on
-similar work), prefer it if task_sim/score is solid — shared lab signal, not spam.
-Imagine media (image/video) is a plus only when the post is already on-topic.
-Demote: spam, engagement bait, off-topic, duplicate angles.
+CRITICAL: If ANY candidate is kind/source synthetic_post (or peer_ai=true),
+include at least ONE synthetic_post in the top {k}. AI posts are required in the dock.
+Peer multiplayer: when peer_ai=true and on-topic, rank it highly.
+Imagine media is a plus only when the post is already on-topic.
+Demote: spam, engagement bait, off-topic, duplicate angles, and posts that only
+share a stopword with the query (e.g. "give"/"more"/"tell").
 
 Return ONLY JSON: {{"order": [<candidate i integers>], "why": "one short sentence"}}
 """
