@@ -26,18 +26,33 @@ _DEFAULT_CONTEXT = {
 }
 
 
-# Last context seen by a query — background loop reuses for fresher gen.
+# Last context seen by a *real* user query — background loop reuses it.
+# Never fall back to hardcoded oauth/rust defaults for gen (that poisons catalog).
 _LAST_CONTEXT: dict[str, Any] | None = None
 
 
 def remember_context(context: dict[str, Any] | None) -> None:
     global _LAST_CONTEXT
-    if context:
-        _LAST_CONTEXT = dict(context)
+    if not context:
+        return
+    prompts = context.get("recent_prompts") or []
+    if isinstance(prompts, str):
+        prompts = [prompts]
+    # Ignore empty / bootstrap junk
+    cleaned = [str(p).strip() for p in prompts if str(p).strip()]
+    if not cleaned and not (context.get("error_snippet") or "").strip():
+        return
+    _LAST_CONTEXT = dict(context)
+    _LAST_CONTEXT["recent_prompts"] = cleaned
 
 
-def last_context() -> dict[str, Any]:
-    return dict(_LAST_CONTEXT) if _LAST_CONTEXT else dict(_DEFAULT_CONTEXT)
+def last_context() -> dict[str, Any] | None:
+    """Return last user session context, or None if none yet (skip blind gen)."""
+    return dict(_LAST_CONTEXT) if _LAST_CONTEXT else None
+
+
+def has_session_context() -> bool:
+    return _LAST_CONTEXT is not None
 
 
 def generate_feed_slice(
@@ -52,10 +67,16 @@ def generate_feed_slice(
     Caps: few X posts + at most one synth so the feed stays fresh and
     query-shaped rather than a giant dump.
     """
-    ctx = context or last_context()
     if context:
         remember_context(context)
+    ctx = context or last_context()
+    if not ctx:
+        log.info("feed_slice skip — no user session context yet")
+        return {"terms": [], "x_upserted": 0, "synth_upserted": 0, "skipped": True}
     terms = curate_search_terms(ctx, usage)
+    if not terms:
+        log.info("feed_slice skip — no search terms from context")
+        return {"terms": [], "x_upserted": 0, "synth_upserted": 0, "skipped": True}
     # Prefer the freshest 3 terms only
     terms = terms[:3]
     store = get_store()

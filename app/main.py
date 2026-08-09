@@ -49,23 +49,17 @@ def _startup() -> None:
         log = logging.getLogger("feeder")
 
         def _loop() -> None:
-            from app.feed_slice import generate_feed_slice
+            from app.feed_slice import generate_feed_slice, has_session_context, last_context
 
             interval = int(os.environ.get("FEEDER_WORKER_INTERVAL_S", "40"))
-            from app.feed_slice import last_context
-
-            # Immediate warm so first TUI open hits real posts
-            try:
-                stats = generate_feed_slice(
-                    last_context(), synth=settings.feeder_enable_synth
-                )
-                log.info("startup warm %s", stats)
-            except Exception:
-                log.exception("startup warm failed")
+            # No startup warm with default oauth/rust terms — that poisons the catalog.
+            # Gen only after a real user query has set session context.
             while True:
                 time.sleep(max(15, interval))
+                if not has_session_context():
+                    log.debug("feed tick skip — waiting for user session context")
+                    continue
                 try:
-                    # Prefer last user-query context so gen stays on-topic
                     stats = generate_feed_slice(
                         last_context(), synth=settings.feeder_enable_synth
                     )
@@ -75,7 +69,7 @@ def _startup() -> None:
 
         threading.Thread(target=_loop, name="feeder-gen-loop", daemon=True).start()
         log.info(
-            "feeder-gen-loop started interval=%ss",
+            "feeder-gen-loop started interval=%ss (no default warm)",
             os.environ.get("FEEDER_WORKER_INTERVAL_S", "40"),
         )
 

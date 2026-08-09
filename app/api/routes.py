@@ -107,7 +107,9 @@ def feed_query(
 
     # Catalog ranked against the user's recent prompts / session text.
     catalog_items = store.list_catalog(limit=200)
-    if not catalog_items:
+    # Do not inject hardcoded fixtures into live mode — empty is OK until
+    # session X pull / gen fills the catalog from the user's work.
+    if not catalog_items and settings.fixture_mode:
         catalog_items = load_fixture_catalog()
     catalog_items = [
         p

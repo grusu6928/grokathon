@@ -243,17 +243,18 @@ class FeedStore:
 
 
     def _connect_and_prepare(self) -> None:
-        """Open connection, ensure schema, seed if empty."""
+        """Open connection, ensure schema. Do NOT auto-seed fixtures into Postgres.
+
+        Empty catalog is fine — session-shaped X/synth fills it on real queries.
+        Auto-seeding oauth/TUI fixtures made every wipe look "warmed" with junk.
+        """
         with self._connect() as conn:
             conn.execute("SELECT 1")
             self._ensure_schema(conn)
             conn.commit()
             n = conn.execute("SELECT count(*) AS c FROM feed_items").fetchone()
             count = int((n or {}).get("c") or 0)
-            if count == 0:
-                self._seed_fixtures(conn)
-                conn.commit()
-                log.info("FeedStore: seeded fixtures into postgres")
+            log.info("FeedStore: feed_items count=%s (no auto-seed)", count)
 
     def _ensure_schema(self, conn) -> None:
         exists = conn.execute(
@@ -565,6 +566,35 @@ class FeedStore:
             return {r["item_id"] for r in rows if r.get("item_id")}
         except Exception:
             return set()
+
+    def clear_catalog(self) -> dict[str, int]:
+        """Wipe feed_items (+ cascaded impressions/feedback). Safe reset.
+
+        Does not drop schema. Use when catalog is poisoned by default-term noise.
+        """
+        if self._dsn is None:
+            n = len(self._mem)
+            self._mem.clear()
+            self._impressions.clear()
+            self._feedback.clear()
+            return {"feed_items": n, "mode": "memory"}
+        try:
+            with self._connect() as conn:
+                # impressions/feedback cascade on feed_items delete
+                before = conn.execute("SELECT count(*) AS c FROM feed_items").fetchone()
+                n = int((before or {}).get("c") or 0)
+                conn.execute("DELETE FROM feed_items")
+                # leftover fingerprints are harmless but clear for a clean slate
+                try:
+                    conn.execute("DELETE FROM query_fingerprints")
+                except Exception:
+                    pass
+                conn.commit()
+            log.info("clear_catalog deleted feed_items=%s", n)
+            return {"feed_items": n, "mode": "postgres"}
+        except Exception as e:
+            log.exception("clear_catalog failed")
+            raise RuntimeError(f"clear_catalog failed: {e}") from e
 
 
 
