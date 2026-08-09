@@ -83,7 +83,7 @@ def health() -> HealthResponse:
     # fixture_mode = forced offline path; memory store is OK for live X/synth
     return HealthResponse(
         fixture_mode=settings.fixture_mode,
-        build="feeder-match-synth-v5",
+        build="feeder-match-synth-v5b",
     )
 
 
@@ -376,7 +376,30 @@ def feed_query(
     # NO catalog_fallback: if empty after mixer, return only X/cohort or empty (per spec)
     result = run_pipeline(candidates, rank_ctx)
     items = [_public_item(it) for it in result.items if is_timeline_item(it)]
+    # Pipeline/diversity can over-prune small carousels — pad back from the
+    # scored pool so the dock still gets a full batch (X + synth).
+    if len(items) < slate_limit:
+        seen = {str(it.get("id")) for it in items}
+        for c in list(pool) + list(scored):
+            if len(items) >= slate_limit:
+                break
+            if not c or not is_timeline_item(c):
+                continue
+            cid = str(c.get("id") or "")
+            if not cid or cid in seen:
+                continue
+            items.append(_public_item(c))
+            seen.add(cid)
+        if len(items) > len(result.items):
+            sources_used.append("slate_pad")
     items = items[:slate_limit]
+    # Prefer synth near the front when present
+    synth_i = next(
+        (i for i, it in enumerate(items) if (it.get("kind") or it.get("source_type")) == "synthetic_post"),
+        None,
+    )
+    if synth_i is not None and synth_i > 1:
+        items[1], items[synth_i] = items[synth_i], items[1]
 
     # Ensure kind is set for TUI clients that prefer `kind` over `source_type`
     for it in items:
