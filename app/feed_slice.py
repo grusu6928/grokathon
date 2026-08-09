@@ -26,6 +26,20 @@ _DEFAULT_CONTEXT = {
 }
 
 
+# Last context seen by a query — background loop reuses for fresher gen.
+_LAST_CONTEXT: dict[str, Any] | None = None
+
+
+def remember_context(context: dict[str, Any] | None) -> None:
+    global _LAST_CONTEXT
+    if context:
+        _LAST_CONTEXT = dict(context)
+
+
+def last_context() -> dict[str, Any]:
+    return dict(_LAST_CONTEXT) if _LAST_CONTEXT else dict(_DEFAULT_CONTEXT)
+
+
 def generate_feed_slice(
     context: dict[str, Any] | None = None,
     usage: list[dict[str, Any]] | None = None,
@@ -33,27 +47,34 @@ def generate_feed_slice(
     workspace_key: str | None = None,
     synth: bool = True,
 ) -> dict[str, Any]:
-    """Materialize posts into the catalog. Safe to call from worker.
+    """Materialize a *small* slate into the catalog. Safe to call from worker.
 
-    Returns stats: {terms, x_upserted, synth_upserted}.
+    Caps: few X posts + at most one synth so the feed stays fresh and
+    query-shaped rather than a giant dump.
     """
-    ctx = context or dict(_DEFAULT_CONTEXT)
+    ctx = context or last_context()
+    if context:
+        remember_context(context)
     terms = curate_search_terms(ctx, usage)
+    # Prefer the freshest 3 terms only
+    terms = terms[:3]
     store = get_store()
-    existing = store.list_catalog(limit=80)
+    existing = store.list_catalog(limit=40)
 
-    x_posts = fetch_x_posts(terms, max_per_term=4)
+    x_posts = fetch_x_posts(terms, max_per_term=2)
     # Fallback: Grok x_search if X API empty
     if not x_posts:
         try:
             from app.sources.x_search import search_x_sync
 
-            raw = search_x_sync(ctx, limit=8)
+            raw = search_x_sync(ctx, limit=4)
             x_posts = [_legacy_to_post(r) for r in raw if r]
             x_posts = [p for p in x_posts if p]
         except Exception as e:
             log.warning("x_search fallback failed: %s", e)
 
+    # Hard cap total X upserts per tick
+    x_posts = x_posts[:4]
     x_n = 0
     for p in x_posts:
         p = _ensure_timeline(p)
@@ -69,7 +90,7 @@ def generate_feed_slice(
     if synth:
         post = generate_post(
             terms,
-            seed_x_posts=x_posts[:3],
+            seed_x_posts=x_posts[:2],
             existing_similar=existing,
             workspace_key=workspace_key,
         )

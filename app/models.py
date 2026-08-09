@@ -18,7 +18,7 @@ class FeedContext(BaseModel):
 class QueryRequest(BaseModel):
     user_id: Optional[str] = None
     workspace_key: Optional[str] = None
-    limit: int = 15
+    limit: int = Field(default=5, ge=1, le=10)
     context: FeedContext = Field(default_factory=FeedContext)
 
 

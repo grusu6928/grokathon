@@ -52,16 +52,23 @@ def _startup() -> None:
             from app.feed_slice import generate_feed_slice
 
             interval = int(os.environ.get("FEEDER_WORKER_INTERVAL_S", "40"))
+            from app.feed_slice import last_context
+
             # Immediate warm so first TUI open hits real posts
             try:
-                stats = generate_feed_slice(synth=settings.feeder_enable_synth)
+                stats = generate_feed_slice(
+                    last_context(), synth=settings.feeder_enable_synth
+                )
                 log.info("startup warm %s", stats)
             except Exception:
                 log.exception("startup warm failed")
             while True:
                 time.sleep(max(15, interval))
                 try:
-                    stats = generate_feed_slice(synth=settings.feeder_enable_synth)
+                    # Prefer last user-query context so gen stays on-topic
+                    stats = generate_feed_slice(
+                        last_context(), synth=settings.feeder_enable_synth
+                    )
                     log.info("feed tick %s", stats)
                 except Exception:
                     log.exception("feed tick failed")

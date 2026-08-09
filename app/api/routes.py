@@ -149,13 +149,22 @@ def feed_query(
 
     # Rank — no compose CTA
     seen = store.recent_seen_ids(user_id)
+    # Remember context so background gen stays aligned with active work.
+    try:
+        from app.feed_slice import remember_context
+
+        remember_context(ctx)
+    except Exception:
+        pass
+
+    slate_limit = max(1, min(int(body.limit or 5), 10))
     rank_ctx = RankContext(
         user_id=user_id,
         workspace_key=body.workspace_key,
         query_text=query_text,
         query_embedding=query_embedding,
         seen_recently_ids=seen,
-        limit=body.limit or 15,
+        limit=slate_limit,
         include_compose_cta=False,
     )
     # Drop non-timeline before rank
