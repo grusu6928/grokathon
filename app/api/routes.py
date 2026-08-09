@@ -97,8 +97,15 @@ def feed_query(
 
     from app.feed_slice import is_timeline_item, _ensure_timeline, _legacy_to_post
 
-    # Catalog is the fast path. Background gen-loop keeps it warm with X + synth.
-    # Never block the TUI on live X/LLM during /v1/feed/query.
+    # Remember context FIRST so background gen + this request share work terms.
+    try:
+        from app.feed_slice import remember_context
+
+        remember_context(ctx)
+    except Exception:
+        pass
+
+    # Catalog ranked against the user's recent prompts / session text.
     catalog_items = store.list_catalog(limit=200)
     if not catalog_items:
         catalog_items = load_fixture_catalog()
@@ -107,19 +114,44 @@ def feed_query(
         for p in (_ensure_timeline(dict(i)) or _legacy_to_post(dict(i)) for i in catalog_items)
         if p and is_timeline_item(p)
     ]
+    # Prefer items that actually overlap the session query — drop pure noise.
+    min_sim = 0.05 if (query_text or "").strip() else 0.0
     cat = search_catalog(
         catalog_items,
         query_embedding=query_embedding,
         workspace_key=body.workspace_key,
         user_id=user_id,
-        limit=50,
+        limit=40,
         query_text=query_text,
+        min_similarity=min_sim,
     )
     candidates = merge_candidates(candidates, cat)
     sources_used.append("catalog")
 
-    # Kick a non-blocking slice generation so the feed keeps growing.
-    # Skip when fixture mode or catalog is already huge this tick.
+    # Fast, context-shaped X pull (short timeout) so the slate tracks the session
+    # instead of whatever the background loop last dumped (oauth/rust defaults).
+    if not settings.fixture_mode and (ctx.get("recent_prompts") or query_text):
+        try:
+            from app.sources.search_terms import curate_search_terms
+            from app.sources.x_api import fetch_x_posts
+
+            terms = curate_search_terms(ctx, limit=3)
+            x_live = fetch_x_posts(terms, max_per_term=2, timeout_s=4.0)
+            if x_live:
+                for p in x_live[:5]:
+                    store.upsert_item(p)
+                candidates = merge_candidates(candidates, x_live[:5])
+                sources_used.append("x_session")
+                log.info(
+                    "query session x terms=%s n=%d prompts=%s",
+                    terms,
+                    len(x_live),
+                    (ctx.get("recent_prompts") or [])[:2],
+                )
+        except Exception as e:
+            log.warning("session x pull failed: %s", e)
+
+    # Async gen with *this* context so catalog catches up for the next refresh.
     synth_enqueued = False
     if not settings.fixture_mode:
         try:
@@ -149,13 +181,6 @@ def feed_query(
 
     # Rank — no compose CTA
     seen = store.recent_seen_ids(user_id)
-    # Remember context so background gen stays aligned with active work.
-    try:
-        from app.feed_slice import remember_context
-
-        remember_context(ctx)
-    except Exception:
-        pass
 
     slate_limit = max(1, min(int(body.limit or 5), 10))
     rank_ctx = RankContext(
@@ -170,6 +195,10 @@ def feed_query(
     # Drop non-timeline before rank
     candidates = [c for c in candidates if is_timeline_item(c) or _ensure_timeline(c)]
     candidates = [c for c in candidates if c and is_timeline_item(c)]
+    # If session filter wiped the pool, fall back to unfiltered catalog top-k
+    if not candidates and catalog_items:
+        candidates = list(catalog_items)[:40]
+        sources_used.append("catalog_fallback")
     result = run_pipeline(candidates, rank_ctx)
     items = [_public_item(it) for it in result.items if is_timeline_item(it)]
 
