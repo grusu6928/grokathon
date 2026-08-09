@@ -17,17 +17,17 @@ log = logging.getLogger("feeder.worker")
 def main() -> None:
     settings = get_settings()
     log.info("worker starting role=%s fixture=%s", settings.feeder_role, settings.fixture_mode)
-    interval = 300  # 5 min
+    # Warm catalog often so the dock never waits on LLM/X
+    interval = int(__import__("os").environ.get("FEEDER_WORKER_INTERVAL_S", "60"))
     while True:
         try:
-            from app.workers.aggregate import run_aggregate_tick
-            from app.workers.synthesize import run_synthesize_tick
+            from app.feed_slice import generate_feed_slice
 
-            run_aggregate_tick()
-            run_synthesize_tick()
+            # One combined slice: X fetch + optional synth
+            generate_feed_slice(synth=settings.feeder_enable_synth)
         except Exception as e:
             log.exception("worker tick failed: %s", e)
-        time.sleep(interval)
+        time.sleep(max(15, interval))
 
 
 if __name__ == "__main__":

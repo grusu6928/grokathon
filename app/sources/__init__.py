@@ -12,11 +12,15 @@ from app.sources.catalog import (
     search_catalog,
 )
 from app.sources.x_search import build_search_query, search_x, search_x_sync
+from app.sources.search_terms import curate_search_terms
+from app.sources.x_api import fetch_x_posts
 
 __all__ = [
     "build_search_query",
     "search_x",
     "search_x_sync",
+    "curate_search_terms",
+    "fetch_x_posts",
     "content_hash",
     "search_catalog",
     "load_fixture_catalog",

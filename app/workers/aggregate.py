@@ -1,32 +1,19 @@
-"""Periodic X aggregate for hot topics (best-effort)."""
+"""Periodic X + catalog warm via generate_feed_slice."""
 
 from __future__ import annotations
 
 import logging
 
 from app.config import get_settings
-from app.db import get_store
-from app.sources.x_search import search_x_sync
+from app.feed_slice import generate_feed_slice
 
 log = logging.getLogger("feeder.worker.aggregate")
 
 
 def run_aggregate_tick() -> int:
     settings = get_settings()
-    if settings.fixture_mode or not settings.feeder_enable_x_search:
-        log.info("aggregate skip (fixture or disabled)")
+    if settings.feeder_fixture_mode and not settings.feeder_enable_x_search:
+        log.info("aggregate skip")
         return 0
-    store = get_store()
-    # Pull a generic eng query; real system would use active topic_keys
-    ctx = {
-        "recent_prompts": ["software engineering oauth rust python"],
-        "error_snippet": "",
-        "diff_summary": "",
-    }
-    items = search_x_sync(ctx, limit=5)
-    n = 0
-    for it in items:
-        store.upsert_item(it)
-        n += 1
-    log.info("aggregate upserted %d", n)
-    return n
+    stats = generate_feed_slice(synth=settings.feeder_enable_synth)
+    return int(stats.get("x_upserted") or 0) + int(stats.get("synth_upserted") or 0)

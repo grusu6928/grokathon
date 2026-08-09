@@ -10,27 +10,21 @@ from typing import Any, Dict, List, Literal, Optional, TypedDict
 
 SourceType = Literal[
     "x_post",
-    "digest",
-    "explainer_video",
-    "voice_brief",
-    "activity",
+    "synthetic_post",
     "user_post",
-    "compose_cta",
 ]
 
 MediaKind = Literal["image", "video", "audio", "none"]
 
+TIMELINE_KINDS = frozenset({"x_post", "synthetic_post", "user_post"})
+
 # Pure-synth source types (diversity budget)
-SYNTH_SOURCE_TYPES = frozenset({"digest", "explainer_video", "voice_brief"})
+SYNTH_SOURCE_TYPES = frozenset({"synthetic_post"})
 
 SOURCE_PRIORS: Dict[str, float] = {
     "x_post": 1.05,
-    "digest": 1.00,
-    "explainer_video": 1.02,
-    "voice_brief": 0.95,
-    "activity": 0.90,
+    "synthetic_post": 1.00,
     "user_post": 1.00,
-    "compose_cta": 1.00,
 }
 
 
@@ -105,7 +99,7 @@ class RankContext:
     now_iso: Optional[str] = None  # override clock for tests
     limit: int = 15
     min_quality: float = 0.4
-    include_compose_cta: bool = True
+    include_compose_cta: bool = False
     # keyword tokens for heuristic task_sim when embeddings absent
     query_tokens: frozenset = field(default_factory=frozenset)
 

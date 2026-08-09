@@ -69,7 +69,8 @@ def _public_item(item: dict[str, Any]) -> dict[str, Any]:
 @router.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     settings = get_settings()
-    return HealthResponse(fixture_mode=settings.fixture_mode or get_store().using_memory)
+    # fixture_mode = forced offline path; memory store is OK for live X/synth
+    return HealthResponse(fixture_mode=settings.fixture_mode)
 
 
 @router.post("/v1/feed/query", response_model=QueryResponse)
@@ -94,10 +95,17 @@ def feed_query(
     sources_used: list[str] = []
     candidates: list[dict[str, Any]] = []
 
-    # Catalog
+    from app.feed_slice import is_timeline_item, _ensure_timeline, _legacy_to_post
+
+    # Catalog only (worker warms X + synth). Never block on LLM here.
     catalog_items = store.list_catalog(limit=200)
     if not catalog_items:
         catalog_items = load_fixture_catalog()
+    catalog_items = [
+        p
+        for p in (_ensure_timeline(dict(i)) or _legacy_to_post(dict(i)) for i in catalog_items)
+        if p and is_timeline_item(p)
+    ]
     cat = search_catalog(
         catalog_items,
         query_embedding=query_embedding,
@@ -109,16 +117,27 @@ def feed_query(
     candidates = merge_candidates(candidates, cat)
     sources_used.append("catalog")
 
-    # X search
-    try:
-        x_items = search_x_sync(ctx, limit=8)
-        if x_items:
-            candidates = merge_candidates(candidates, x_items)
-            sources_used.append("x_search")
-    except Exception as e:
-        log.warning("x_search failed: %s", e)
+    # Live X on every query when not forced fixture (catalog still preferred after warm)
+    if not settings.fixture_mode:
+        try:
+            from app.sources.search_terms import curate_search_terms
+            from app.sources.x_api import fetch_x_posts
 
-    # Rank
+            terms = curate_search_terms(ctx)
+            x_items = fetch_x_posts(terms, max_per_term=5)
+            if not x_items and settings.xai_api_key:
+                raw = search_x_sync(ctx, limit=8)
+                x_items = [p for p in (_legacy_to_post(r) for r in raw) if p]
+            if x_items:
+                for p in x_items:
+                    store.upsert_item(p)
+                candidates = merge_candidates(candidates, x_items)
+                sources_used.append("x_api")
+                log.info("query live x_posts=%d terms=%s", len(x_items), terms[:3])
+        except Exception as e:
+            log.warning("inline x fetch failed: %s", e)
+
+    # Rank — no compose CTA
     seen = store.recent_seen_ids(user_id)
     rank_ctx = RankContext(
         user_id=user_id,
@@ -127,38 +146,16 @@ def feed_query(
         query_embedding=query_embedding,
         seen_recently_ids=seen,
         limit=body.limit or 15,
-        include_compose_cta=True,
+        include_compose_cta=False,
     )
+    # Drop non-timeline before rank
+    candidates = [c for c in candidates if is_timeline_item(c) or _ensure_timeline(c)]
+    candidates = [c for c in candidates if c and is_timeline_item(c)]
     result = run_pipeline(candidates, rank_ctx)
-    items = [_public_item(it) for it in result.items]
+    items = [_public_item(it) for it in result.items if is_timeline_item(it)]
 
     store.log_impressions(user_id, query_id, items)
-
-    # Optional async-ish synth enqueue signal (sync no-op enqueue flag)
     synth_enqueued = False
-    if settings.feeder_enable_synth and not settings.fixture_mode:
-        try:
-            from app.synth import compute_coverage, synthesize_for_topic, topic_key_from_context
-
-            cov_result = compute_coverage(candidates)
-            cov = float(getattr(cov_result, "coverage", cov_result) or 0.0)
-            if cov < 0.5:
-                topic = topic_key_from_context(ctx) or "general"
-                # best-effort inline once in non-fixture (may be slow — skip if fixture)
-                synth_enqueued = True
-                # Don't block demo path heavily: only try if few items
-                if len(items) < 5:
-                    new_item = synthesize_for_topic(ctx, topic, existing_similar=candidates[:10])
-                    if new_item:
-                        store.upsert_item(new_item)
-                        # re-rank quickly with new item
-                        candidates = merge_candidates(candidates, [new_item])
-                        result = run_pipeline(candidates, rank_ctx)
-                        items = [_public_item(it) for it in result.items]
-                        sources_used.append("synth")
-                        synth_enqueued = False
-        except Exception as e:
-            log.warning("synth path: %s", e)
 
     took_ms = int((time.perf_counter() - t0) * 1000)
     return QueryResponse(
@@ -195,21 +192,44 @@ def feed_post(
     user_id = _resolve_user(body.user_id, x_user_id)
     title = redact_text(body.title)
     body_md = redact_text(body.body_md)
+    text = body_md or title
+    handle = user_id.replace(" ", "_")[:24] or "user"
     item = {
         "id": str(uuid.uuid4()),
+        "kind": "user_post",
         "source_type": "user_post",
-        "title": title,
-        "body_md": body_md,
-        "media": body.media or {"kind": "none"},
+        "author": {
+            "handle": handle,
+            "display_name": user_id,
+            "avatar_url": None,
+            "verified": False,
+        },
+        "text": text,
+        "title": title or text[:120],
+        "body_md": text,
+        "created_at": __import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc
+        ).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "media": [],
+        "metrics": {"replies": 0, "reposts": 0, "likes": 0, "views": None},
+        "x": {"post_id": None, "url": None},
+        "ai": {"generated": False, "model": None},
         "provenance": {"ai_generated": False, "urls": []},
         "ai_generated": False,
         "topic_key": None,
         "workspace_key": body.workspace_key,
-        "user_id": None,  # shared catalog
+        "user_id": None,
         "author_id": user_id,
         "quality_score": 0.85,
         "content_hash": content_hash(title, body_md),
         "reason_chips": ["Shared post"],
+        "feed": {
+            "topic_key": None,
+            "search_terms": [],
+            "reason_chips": ["Shared post"],
+            "score": None,
+            "workspace_key": body.workspace_key,
+        },
     }
     # optional embed
     emb = get_embeddings().embed_document(f"{title}\n{body_md}")

@@ -238,29 +238,17 @@ def build_reason_chips(
     chips: list[str] = []
     st = str(item.get("source_type", ""))
 
-    if st == "x_post":
+    kind = str(item.get("kind") or st)
+    if kind == "x_post" or st == "x_post":
         chips.append("From X")
-    elif st == "explainer_video":
-        chips.append("Imagine video")
-        chips.append("AI-generated")
-    elif st == "voice_brief":
-        chips.append("Voice brief")
-        chips.append("AI-generated")
-    elif st == "digest":
-        chips.append("AI-generated")
-    elif st == "activity":
-        chips.append("Your session")
-    elif st == "user_post":
+    elif kind == "synthetic_post" or st == "synthetic_post":
+        chips.append("AI")
+    elif kind == "user_post" or st == "user_post":
         chips.append("Shared post")
-    elif st == "compose_cta":
-        chips.append("Compose")
 
-    if item.get("ai_generated") and "AI-generated" not in chips and st not in (
-        "explainer_video",
-        "voice_brief",
-        "digest",
-    ):
-        chips.append("AI-generated")
+    ai = item.get("ai") or {}
+    if (item.get("ai_generated") or ai.get("generated")) and "AI" not in chips and "AI-generated" not in chips:
+        chips.append("AI")
 
     # Matched: <topic fragment>
     tsim = components.get("task_sim", 0.0)

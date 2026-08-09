@@ -50,9 +50,18 @@ class Settings(BaseSettings):
     )
     embedding_dim: int = 1024
 
-    x_bearer_token: Optional[str] = None
-    x_consumer_key: Optional[str] = None
-    x_consumer_key_secret: Optional[str] = None
+    x_bearer_token: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("X_BEARER_TOKEN"),
+    )
+    x_consumer_key: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("X_CONSUMER_KEY"),
+    )
+    x_consumer_key_secret: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("X_CONSUMER_KEY_SECRET"),
+    )
 
     feeder_enable_x_search: bool = True
     feeder_enable_synth: bool = True
@@ -62,11 +71,12 @@ class Settings(BaseSettings):
 
     @property
     def fixture_mode(self) -> bool:
+        """Forced only via FEEDER_FIXTURE_MODE=1. Live if X bearer or xAI present."""
         if self.feeder_fixture_mode:
             return True
-        if not self.xai_api_key and not self.has_postgres:
-            return True
-        return False
+        if self.x_bearer_token or self.xai_api_key:
+            return False
+        return True
 
     @property
     def has_postgres(self) -> bool:

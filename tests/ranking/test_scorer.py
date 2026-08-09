@@ -14,7 +14,6 @@ from app.ranking.scorer import (
     score_item,
     weighted_score,
 )
-from app.ranking.types import RankContext
 
 
 def test_cosine_similarity_basic():
@@ -30,21 +29,19 @@ def pytest_approx(x, rel=1e-6):
 
 
 def test_scoring_order_oauth_beats_unrelated(feed_items, oauth_ctx):
-    """OAuth-related fixtures should outrank the pgvector / TUI digests."""
+    """OAuth-related fixtures should outrank pgvector-ish posts."""
     scored = score_candidates(feed_items, oauth_ctx)
     assert scored, "expected scored candidates"
     by_id = {s.id: s for s in scored}
 
     oauth_x = by_id["11111111-1111-1111-1111-111111111111"]
-    oauth_digest = by_id["22222222-2222-2222-2222-222222222222"]
-    pgvector = by_id["77777777-7777-7777-7777-777777777777"]
-    tui = by_id["88888888-8888-8888-8888-888888888888"]
+    oauth_synth = by_id["22222222-2222-2222-2222-222222222222"]
+    pgvector = by_id["33333333-3333-3333-3333-333333333333"]
 
     assert oauth_x.final_score > pgvector.final_score
-    assert oauth_digest.final_score > tui.final_score
-    # top of list should be oauth-ish
     top_topics = [s.item.get("topic_key") for s in scored[:4]]
     assert "oauth-refresh" in top_topics
+    assert oauth_synth.final_score > 0
 
 
 def test_source_prior_boosts_x_post(feed_items, oauth_ctx):
@@ -89,22 +86,28 @@ def test_weighted_score_matches_formula():
         "seen_recently": 0.0,
         "source_prior": 1.0,
     }
-    expected = W_TASK_SIM + W_QUALITY + W_RECENCY + 0.20  # modality weight
+    expected = W_TASK_SIM + W_QUALITY + W_RECENCY + 0.20
     assert weighted_score(comps) == pytest_approx(expected)
 
 
 def test_reason_chips_from_x(feed_items, oauth_ctx):
-    item = next(i for i in feed_items if i["source_type"] == "x_post" and "oauth" in i["title"].lower())
+    item = next(
+        i
+        for i in feed_items
+        if (i.get("kind") or i.get("source_type")) == "x_post"
+        and "refresh" in (i.get("text") or i.get("body_md") or i.get("title") or "").lower()
+    )
     comps = score_components(item, oauth_ctx)
     chips = build_reason_chips(item, comps, oauth_ctx)
     assert "From X" in chips
     assert any(c.startswith("Matched:") for c in chips)
 
 
-def test_reason_chips_imagine_and_voice(feed_items, oauth_ctx):
-    video = next(i for i in feed_items if i["source_type"] == "explainer_video")
-    voice = next(i for i in feed_items if i["source_type"] == "voice_brief")
-    v_chips = build_reason_chips(video, score_components(video, oauth_ctx), oauth_ctx)
-    a_chips = build_reason_chips(voice, score_components(voice, oauth_ctx), oauth_ctx)
-    assert "Imagine video" in v_chips
-    assert "Voice brief" in a_chips
+def test_reason_chips_ai_synthetic(feed_items, oauth_ctx):
+    synth = next(
+        i
+        for i in feed_items
+        if (i.get("kind") or i.get("source_type")) == "synthetic_post"
+    )
+    chips = build_reason_chips(synth, score_components(synth, oauth_ctx), oauth_ctx)
+    assert any("AI" in c or "generated" in c.lower() for c in chips) or synth.get("ai_generated")

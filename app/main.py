@@ -34,11 +34,27 @@ def _startup() -> None:
 
     store = get_store()
     logging.getLogger("feeder").info(
-        "feeder up role=%s memory=%s fixture=%s",
+        "feeder up role=%s memory=%s fixture=%s x_bearer=%s xai=%s",
         settings.feeder_role,
         store.using_memory,
         settings.fixture_mode,
+        bool(settings.x_bearer_token),
+        bool(settings.xai_api_key),
     )
+    # Warm catalog with real X + synth in background (never block boot long)
+    if not settings.fixture_mode and settings.feeder_role == "api":
+        import threading
+
+        def _warm() -> None:
+            try:
+                from app.feed_slice import generate_feed_slice
+
+                stats = generate_feed_slice(synth=settings.feeder_enable_synth)
+                logging.getLogger("feeder").info("startup warm %s", stats)
+            except Exception:
+                logging.getLogger("feeder").exception("startup warm failed")
+
+        threading.Thread(target=_warm, name="feeder-warm", daemon=True).start()
 
 
 def run() -> None:
