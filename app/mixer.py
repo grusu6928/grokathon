@@ -149,12 +149,18 @@ def llm_rerank(
         prov = c.get("provenance") if isinstance(c.get("provenance"), dict) else {}
         triggered = prov.get("triggered_by") or ""
         triggered_s = str(triggered).strip() if triggered else ""
-        peer = bool(
-            (c.get("source_type") or c.get("kind")) == "synthetic_post"
-            and triggered_s
-            and viewer_s
-            and triggered_s != viewer_s
-        )
+        is_synth = (c.get("source_type") or c.get("kind")) == "synthetic_post"
+        peer = bool(is_synth and triggered_s and viewer_s and triggered_s != viewer_s)
+        # Align with merge_and_score: peer only "counts" if already scored on-topic
+        if peer:
+            pr = c.get("peer_rel")
+            ts = c.get("task_sim")
+            chips_l = [str(x) for x in (c.get("reason_chips") or [])]
+            if "Peer AI" not in chips_l and not (
+                (pr is not None and float(pr) >= PEER_SYNTH_MIN_SIM)
+                or (ts is not None and float(ts) >= PEER_SYNTH_MIN_SIM)
+            ):
+                peer = False
         media = c.get("media") or []
         if isinstance(media, dict):
             media_kinds = [media.get("kind")] if media.get("kind") else []
@@ -406,7 +412,29 @@ def merge_and_score(
             and triggered_s == viewer_s
         )
 
-        if peer_synth and sim >= PEER_SYNTH_MIN_SIM:
+        # Peer relevance: full-body Jaccard dilutes long synth posts. Also use
+        # title / topic_key / search_terms overlap so multiplayer chips fire when
+        # the *topic* matches even if embeddings are missing.
+        peer_rel = sim
+        if peer_synth and q_tokens:
+            title = item.get("title") or ""
+            topic = str(item.get("topic_key") or "").replace("-", " ")
+            terms = item.get("search_terms") or (item.get("feed") or {}).get("search_terms") or []
+            focus = " ".join(
+                [title, topic] + [str(t) for t in (terms if isinstance(terms, list) else [])[:4]]
+            )
+            focus_toks = tokenize(focus)
+            if focus_toks:
+                focus_sim = len(q_tokens & focus_toks) / max(len(q_tokens | focus_toks), 1)
+                peer_rel = max(peer_rel, focus_sim)
+            # Any meaningful query token in title/topic counts as on-topic peer
+            focus_l = focus.lower()
+            if any(len(t) >= 3 and t in focus_l for t in q_tokens):
+                peer_rel = max(peer_rel, PEER_SYNTH_MIN_SIM)
+
+        peer_on_topic = peer_synth and peer_rel >= PEER_SYNTH_MIN_SIM
+
+        if peer_on_topic:
             boost *= PEER_SYNTH_BOOST
         elif self_synth:
             boost *= SELF_SYNTH_BOOST
@@ -416,8 +444,10 @@ def merge_and_score(
         item["score"] = round(final_score, 3)
         item.setdefault("hotness", h)
         item.setdefault("task_sim", round(sim, 3))
+        if peer_synth:
+            item["peer_rel"] = round(peer_rel, 3)
 
-        if peer_synth and sim >= PEER_SYNTH_MIN_SIM:
+        if peer_on_topic:
             # Preserve concurrent chips (Imagine, Matched:, LLM rank, pack terms)
             existing = item.get("reason_chips") or []
             if not isinstance(existing, list):

@@ -2,6 +2,12 @@
 
 Uses ``DB_CONNECTION_STRING`` / ``DATABASE_URL`` with psycopg + pgvector.
 Falls back to in-memory fixtures when unset or ``FEEDER_FIXTURE_MODE=1``.
+
+Connection strategy:
+  - Small process-local pool (default 4) so heartbeats/queries don't open a
+    fresh TCP session per call (Supabase session pooler caps ~15 clients).
+  - Prefer transaction-mode pooler port 6543 when on *.pooler.supabase.com.
+  - touch_session is debounced in-process (default 20s).
 """
 
 from __future__ import annotations
@@ -10,15 +16,23 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from queue import Empty, Full, Queue
+from typing import Any, Iterator, Optional
 
 from app.config import Settings, get_settings
 from app.sources.catalog import content_hash, load_fixture_catalog
 
 log = logging.getLogger("feeder.db")
+
+# Supabase free/pro session pooler is tiny — keep our side tiny too.
+_POOL_SIZE = max(1, min(int(os.environ.get("FEEDER_DB_POOL_SIZE", "4")), 10))
+_TOUCH_DEBOUNCE_S = float(os.environ.get("FEEDER_TOUCH_DEBOUNCE_S", "20"))
 
 _SCHEMA_CANDIDATES = [
     Path(__file__).resolve().parents[1] / "migrations_0001_init.sql",
@@ -47,9 +61,26 @@ def _normalize_dsn(dsn: str, *, region: str | None = None, project_ref: str | No
     u = urlparse(dsn)
     host = (u.hostname or "").lower()
 
-    # Already on pooler — ensure sslmode
+    # Already on pooler — prefer transaction mode (6543) for multiplexed clients
     if "pooler.supabase.com" in host:
-        if "sslmode=" not in dsn:
+        # Session mode 5432 exhausts quickly (EMAXCONNSESSION pool_size≈15).
+        # Transaction mode 6543 is safer for many short queries if not already set.
+        prefer_txn = os.environ.get("FEEDER_DB_TXN_POOLER", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+        port = u.port or 5432
+        if prefer_txn and port == 5432:
+            password = unquote(u.password or "")
+            user = u.username or "postgres"
+            netloc = f"{user}:{quote_plus(password)}@{host}:6543"
+            dsn = urlunparse(
+                (u.scheme or "postgresql", netloc, u.path or "/postgres", "", "sslmode=require", "")
+            )
+            log.info("using Supabase transaction pooler :6543 host=%s", host)
+        elif "sslmode=" not in dsn:
             dsn = dsn + ("&" if "?" in dsn else "?") + "sslmode=require"
         return dsn
 
@@ -61,12 +92,12 @@ def _normalize_dsn(dsn: str, *, region: str | None = None, project_ref: str | No
         if reg:
             password = unquote(u.password or "")
             user = f"postgres.{ref}"
-            # Session mode (5432) — works with prepared statements / DDL
-            port = 5432
+            # Transaction mode (6543) — multiplex short queries; prepare_threshold=None
+            port = 6543
             new_host = f"aws-0-{reg}.pooler.supabase.com"
             netloc = f"{user}:{quote_plus(password)}@{new_host}:{port}"
             dsn = urlunparse(("postgresql", netloc, "/postgres", "", "sslmode=require", ""))
-            log.info("rewrote Supabase direct host to IPv4 pooler %s", new_host)
+            log.info("rewrote Supabase direct host to IPv4 txn pooler %s:6543", new_host)
             return dsn
         else:
             log.warning(
@@ -78,6 +109,80 @@ def _normalize_dsn(dsn: str, *, region: str | None = None, project_ref: str | No
     if "sslmode=" not in dsn and ("supabase.co" in dsn or "amazonaws.com" in dsn):
         dsn = dsn + ("&" if "?" in dsn else "?") + "sslmode=require"
     return dsn
+
+
+class _ConnPool:
+    """Tiny blocking connection pool (no extra deps)."""
+
+    def __init__(self, factory, *, maxsize: int = 4) -> None:
+        self._factory = factory
+        self._max = max(1, maxsize)
+        self._q: Queue = Queue(maxsize=self._max)
+        self._created = 0
+        self._lock = threading.Lock()
+
+    def get(self, timeout: float = 20.0):
+        try:
+            return self._q.get_nowait()
+        except Empty:
+            pass
+        with self._lock:
+            if self._created < self._max:
+                self._created += 1
+                try:
+                    return self._factory()
+                except Exception:
+                    self._created -= 1
+                    raise
+        return self._q.get(timeout=timeout)
+
+    def put(self, conn) -> None:
+        if conn is None:
+            return
+        try:
+            if getattr(conn, "closed", False):
+                with self._lock:
+                    self._created = max(0, self._created - 1)
+                return
+            # Drop broken / mid-transaction connections
+            try:
+                conn.rollback()  # ensure IDLE before reuse (no-op if already idle)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                with self._lock:
+                    self._created = max(0, self._created - 1)
+                return
+            self._q.put_nowait(conn)
+        except Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            with self._lock:
+                self._created = max(0, self._created - 1)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            with self._lock:
+                self._created = max(0, self._created - 1)
+
+    def closeall(self) -> None:
+        while True:
+            try:
+                c = self._q.get_nowait()
+            except Empty:
+                break
+            try:
+                c.close()
+            except Exception:
+                pass
+        with self._lock:
+            self._created = 0
 
 
 def _vec_literal(emb: list[float] | None) -> str | None:
@@ -193,9 +298,12 @@ class FeedStore:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
         self._dsn: str | None = None
+        self._pool: _ConnPool | None = None
         self._mem: list[dict[str, Any]] = []
         self._impressions: list[dict[str, Any]] = []
         self._feedback: list[dict[str, Any]] = []
+        self._touch_last: dict[str, float] = {}
+        self._touch_lock = threading.Lock()
 
         use_pg = (
             self.settings.has_postgres
@@ -214,12 +322,18 @@ class FeedStore:
                     region=region,
                     project_ref=pref,
                 )
+                self._pool = _ConnPool(self._new_conn, maxsize=_POOL_SIZE)
                 self._connect_and_prepare()
-                log.info("FeedStore: postgres connected dsn_host=%s", _dsn_host(self._dsn))
+                log.info(
+                    "FeedStore: postgres connected dsn_host=%s pool=%d",
+                    _dsn_host(self._dsn),
+                    _POOL_SIZE,
+                )
                 return
             except Exception as e:
                 log.warning("postgres init failed, falling back to memory catalog: %s", e)
                 self._dsn = None
+                self._pool = None
 
         self._mem = [dict(x) for x in load_fixture_catalog()]
         log.info("FeedStore: memory catalog mode (%d items)", len(self._mem))
@@ -228,19 +342,70 @@ class FeedStore:
     def using_memory(self) -> bool:
         return self._dsn is None
 
-    def _connect(self):
+    def _new_conn(self):
         import psycopg
         from psycopg.rows import dict_row
 
         assert self._dsn
-        # prepare_threshold=None: safer with poolers (session still ok; txn mode needs it)
+        # prepare_threshold=None required for transaction-mode poolers
         return psycopg.connect(
             self._dsn,
             row_factory=dict_row,
             prepare_threshold=None,
-            connect_timeout=15,
+            connect_timeout=10,
         )
 
+    def _connect(self):
+        """Backward-compat: open a one-off connection (prefer checkout())."""
+        return self._new_conn()
+
+    @contextmanager
+    def checkout(self) -> Iterator[Any]:
+        """Borrow a pooled connection; always return it (or drop if dead)."""
+        if self._pool is None:
+            conn = self._new_conn()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            return
+
+        conn = self._pool.get(timeout=20.0)
+        try:
+            yield conn
+            try:
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            # Don't reuse a broken conn
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+            raise
+        finally:
+            if conn is not None:
+                self._pool.put(conn)
 
     def _connect_and_prepare(self) -> None:
         """Open connection, ensure schema. Do NOT auto-seed fixtures into Postgres.
@@ -248,16 +413,14 @@ class FeedStore:
         Empty catalog is fine — session-shaped X/synth fills it on real queries.
         Auto-seeding oauth/TUI fixtures made every wipe look "warmed" with junk.
         """
-        with self._connect() as conn:
+        with self.checkout() as conn:
             conn.execute("SELECT 1")
             self._ensure_schema(conn)
-            conn.commit()
             n = conn.execute("SELECT count(*) AS c FROM feed_items").fetchone()
             count = int((n or {}).get("c") or 0)
             log.info("FeedStore: feed_items count=%s (no auto-seed)", count)
             # Ensure social tables too
             self._ensure_feeder_schema(conn)
-            conn.commit()
 
     def _ensure_schema(self, conn) -> None:
         """Legacy feed_items + query_fingerprints etc from migrations_0001_init.sql."""
@@ -368,7 +531,7 @@ class FeedStore:
         if self._dsn is None:
             return list(self._mem)[:limit]
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 rows = conn.execute(
                     """
                     SELECT id, user_id, author_id, workspace_key, source_type,
@@ -443,7 +606,7 @@ class FeedStore:
             from psycopg.types.json import Jsonb
 
             vec = _vec_literal(emb if isinstance(emb, list) else None)
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 result = conn.execute(
                     """
                     INSERT INTO feed_items (
@@ -523,7 +686,7 @@ class FeedStore:
             self._impressions.extend(rows)
             return
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 for r in rows:
                     conn.execute(
                         """
@@ -550,7 +713,7 @@ class FeedStore:
                         it["engagement"] = eng
             return
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 conn.execute(
                     """
                     INSERT INTO feedback (user_id, item_id, action)
@@ -584,7 +747,7 @@ class FeedStore:
             ]
             return set(ids[:limit])
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 rows = conn.execute(
                     """
                     SELECT item_id::text AS item_id
@@ -611,7 +774,7 @@ class FeedStore:
             self._feedback.clear()
             return {"feed_items": n, "mode": "memory"}
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 # impressions/feedback cascade on feed_items delete
                 before = conn.execute("SELECT count(*) AS c FROM feed_items").fetchone()
                 n = int((before or {}).get("c") or 0)
@@ -646,7 +809,7 @@ class FeedStore:
             return row
         try:
             from psycopg.types.json import Jsonb
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 conn.execute(
                     """
                     INSERT INTO feeder_users (id, handle, device_ids, created_at)
@@ -688,7 +851,7 @@ class FeedStore:
             log.info("memory mode: upsert_session %s for user %s", session_id, user_id)
             return row
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 conn.execute(
                     """
                     INSERT INTO feeder_sessions (id, user_id, workspace_key, device_id, created_at, last_seen_at)
@@ -708,17 +871,29 @@ class FeedStore:
             return row
 
     def touch_session(self, session_id: str) -> bool:
-        """Update last_seen_at. Returns True if session existed."""
+        """Update last_seen_at. Debounced — heartbeats must not open a conn each tick."""
         if self._dsn is None:
             return True
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        now = time.monotonic()
+        with self._touch_lock:
+            last = self._touch_last.get(sid, 0.0)
+            if now - last < _TOUCH_DEBOUNCE_S:
+                return True  # recently touched; skip DB
+            self._touch_last[sid] = now
+            # Bound memory
+            if len(self._touch_last) > 500:
+                cutoff = now - _TOUCH_DEBOUNCE_S * 2
+                self._touch_last = {k: v for k, v in self._touch_last.items() if v >= cutoff}
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 res = conn.execute(
                     "UPDATE feeder_sessions SET last_seen_at = now() WHERE id = %s",
-                    (session_id,),
+                    (sid,),
                 )
-                conn.commit()
-                return res.rowcount > 0
+                return (res.rowcount or 0) > 0
         except Exception as e:
             log.warning("touch_session failed: %s", e)
             return False
@@ -728,7 +903,7 @@ class FeedStore:
         if self._dsn is None:
             return {"mutes": [], "muted_authors": [], "boosts": []}
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 row = conn.execute(
                     """
                     SELECT mutes, muted_authors, boosts
@@ -753,7 +928,7 @@ class FeedStore:
             return
         try:
             from psycopg.types.json import Jsonb
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 conn.execute(
                     """
                     INSERT INTO feeder_users (id, mutes)
@@ -779,7 +954,7 @@ class FeedStore:
             return
         try:
             from psycopg.types.json import Jsonb
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 conn.execute(
                     """
                     INSERT INTO feeder_users (id, muted_authors)
@@ -828,7 +1003,7 @@ class FeedStore:
         try:
             from psycopg.types.json import Jsonb
             vec = _vec_literal(embedding)
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 conn.execute(
                     """
                     INSERT INTO moments (id, user_id, session_id, workspace_key, topic_tokens, prompt_summary, embedding, mutes, updated_at)
@@ -870,7 +1045,7 @@ class FeedStore:
         if self._dsn is None:
             return []
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 params = []
                 sql = """
                     SELECT user_id, session_id, topic_tokens, prompt_summary,
@@ -919,7 +1094,7 @@ class FeedStore:
         if self._dsn is None:
             return []
         try:
-            with self._connect() as conn:
+            with self.checkout() as conn:
                 rows = conn.execute(
                     """
                     SELECT DISTINCT ON (fi.id)

@@ -22,7 +22,8 @@ from app.synth.dedupe import (
     slugify_topic,
     topic_key_from_context,
 )
-from app.synth.generator import fixture_mode_enabled, generate_post
+from app.synth.generator import fixture_mode_enabled
+from app.synth.generator import generate_post as generate_legacy_post
 from app.synth.judge import QUALITY_DROP_THRESHOLD, judge_post, should_keep
 from app.synth.planner import (
     CADENCE_CAPS,
@@ -224,7 +225,9 @@ def synthesize_for_topic(
         return None
 
     # --- 3. Generate ---
-    post = generate_post(topic_key=tk, context=ctx, pillar=chosen)
+    # Use generator.generate_post (legacy pillars). Do NOT bind name generate_post —
+    # app.synth.generate_post is the timeline synth *module* and would shadow it.
+    post = generate_legacy_post(topic_key=tk, context=ctx, pillar=chosen)
     post["topic_key"] = slugify_topic(str(post.get("topic_key") or tk))
     post["pillar"] = chosen
 

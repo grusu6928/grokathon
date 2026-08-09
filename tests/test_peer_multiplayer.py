@@ -57,3 +57,29 @@ def test_self_synth_no_peer_chip():
     }
     out = merge_and_score([item], query_text="oauth refresh", viewer_id="bob")
     assert "Peer AI" not in (out[0].get("reason_chips") or [])
+
+
+def test_peer_chip_on_title_match_despite_long_body():
+    """Long synth bodies dilute Jaccard; title/topic match must still mark Peer AI."""
+    item = {
+        "id": "1",
+        "source_type": "synthetic_post",
+        "kind": "synthetic_post",
+        "title": "Hot take on «oauth refresh token»:",
+        "body_md": (
+            "Most teams debug symptoms. Write down the failing signal first, "
+            "bisect the last green commit, then change one variable. " * 8
+        ),
+        "topic_key": "oauth-refresh-token",
+        "provenance": {"ai_generated": True, "triggered_by": "alice"},
+        "reason_chips": ["AI", "Imagine"],
+        "author": {"handle": "shipyard_dev"},
+    }
+    out = merge_and_score(
+        [item],
+        query_text="oauth refresh token expiry",
+        viewer_id="bob",
+    )
+    assert "Peer AI" in (out[0].get("reason_chips") or [])
+    assert "Imagine" in (out[0].get("reason_chips") or [])
+    assert out[0].get("peer_rel", 0) >= 0.25

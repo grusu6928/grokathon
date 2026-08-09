@@ -244,11 +244,18 @@ def build_reason_chips(
     elif kind == "synthetic_post" or st == "synthetic_post":
         chips.append("AI")
         prov = item.get("provenance") if isinstance(item.get("provenance"), dict) else {}
-        triggered = prov.get("triggered_by") or ""
+        triggered = prov.get("triggered_by") or prov.get("triggered_by_user_id") or ""
         viewer = getattr(ctx, "user_id", None) or ""
         if triggered and viewer and str(triggered) != str(viewer):
-            tsim = components.get("task_sim", 0.0)
-            if tsim >= 0.25:
+            # Prefer mixer peer_rel; else task_sim; else title/topic token hit
+            tsim = float(components.get("task_sim", 0.0) or 0.0)
+            peer_rel = float(item.get("peer_rel") or 0.0)
+            on_topic = max(tsim, peer_rel) >= 0.25
+            if not on_topic:
+                q_tokens = set(ctx.query_tokens) if getattr(ctx, "query_tokens", None) else tokenize(ctx.query_text or "")
+                focus = f"{item.get('title') or ''} {str(item.get('topic_key') or '').replace('-', ' ')}".lower()
+                on_topic = any(len(t) >= 3 and t in focus for t in q_tokens)
+            if on_topic:
                 chips.insert(0, "Peer AI")
     elif kind == "user_post" or st == "user_post":
         chips.append("Shared post")
