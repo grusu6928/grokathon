@@ -61,10 +61,13 @@ def curate_search_terms(
     usage: list[dict[str, Any]] | None = None,
     *,
     limit: int = 6,
+    mutes: list[str] | None = None,
 ) -> list[str]:
-    """Return short X-safe search queries (no invalid operators)."""
+    """Return short X-safe search queries (no invalid operators). Improved for pack: up to 6 distinct, respects mutes."""
     ctx = context or {}
     phrases: list[str] = []
+    mutes = mutes or []
+    mute_set = {m.lower() for m in mutes}
 
     def add_phrase(raw: str, max_words: int = 6) -> None:
         raw = _clean_phrase(raw)
@@ -73,9 +76,8 @@ def curate_search_terms(
         toks = _tokens(raw)
         if not toks:
             return
-        # Prefer multi-word technical phrases
         phrase = " ".join(toks[:max_words])
-        if len(phrase) >= 4:
+        if len(phrase) >= 3 and not any(mut in phrase.lower() for mut in mute_set):
             phrases.append(phrase)
 
     err = (ctx.get("error_snippet") or "").strip()
@@ -85,9 +87,8 @@ def curate_search_terms(
     prompts = ctx.get("recent_prompts") or []
     if isinstance(prompts, str):
         prompts = [prompts]
-    for p in prompts[:5]:
-        # Prefer keeping the full technical phrase (e.g. "how LLMs work")
-        add_phrase(str(p)[:160], max_words=8)
+    for p in prompts[:6]:  # more prompts for diversity
+        add_phrase(str(p)[:200], max_words=6)
 
     diff = (ctx.get("diff_summary") or "").strip()
     if diff:
@@ -110,26 +111,30 @@ def curate_search_terms(
         if t == "tool_end" and payload.get("name"):
             add_phrase(str(payload["name"]).replace("_", " "))
 
-    # Dedup case-insensitive, drop tiny garbage
+    # Dedup case-insensitive, prefer longer/more specific, respect mutes again
     seen: set[str] = set()
     terms: list[str] = []
-    for p in phrases:
+    for p in sorted(phrases, key=len, reverse=True):  # longer first for diversity
         key = p.lower()
         if key in seen:
             continue
-        # drop single very generic tokens
         words = p.split()
         if len(words) == 1 and words[0].lower() in _STOP:
             continue
-        if len(p) < 4:
+        if len(p) < 3:
             continue
         seen.add(key)
         terms.append(p[:80])
+        if len(terms) >= limit:
+            break
 
     if not terms:
         terms = [
             "rust programming",
             "software engineering",
             "developer tools",
+            "ai coding assistant",
+            "tui interface",
+            "database indexing",
         ]
     return terms[:limit]

@@ -210,3 +210,55 @@ as $$
   order by qf.embedding <=> query_embedding
   limit 1;
 $$;
+
+-- Feeder social/session backend tables (feature/feeder)
+-- Stable user prefs, live sessions, live work "moments" for cohort matching via embedding + topic_tokens
+
+create table if not exists feeder_users (
+  id text primary key,  -- stable uuid string
+  handle text,
+  device_ids jsonb default '[]'::jsonb,
+  mutes jsonb default '[]'::jsonb,      -- topic tokens
+  muted_authors jsonb default '[]'::jsonb,
+  boosts jsonb default '[]'::jsonb,
+  created_at timestamptz default now()
+);
+
+create index if not exists feeder_users_handle_idx on feeder_users (handle);
+
+create table if not exists feeder_sessions (
+  id text primary key,
+  user_id text not null references feeder_users(id),
+  workspace_key text,
+  device_id text,
+  created_at timestamptz default now(),
+  last_seen_at timestamptz default now()
+);
+
+create index if not exists feeder_sessions_user_id_idx on feeder_sessions (user_id, last_seen_at desc);
+create index if not exists feeder_sessions_last_seen_idx on feeder_sessions (last_seen_at desc);
+
+create table if not exists moments (
+  id text primary key,
+  user_id text not null references feeder_users(id),
+  session_id text references feeder_sessions(id),
+  workspace_key text,
+  topic_tokens jsonb default '[]'::jsonb,
+  prompt_summary text,  -- redacted short summary
+  embedding vector(1024),
+  mutes jsonb default '[]'::jsonb,
+  updated_at timestamptz default now()
+);
+
+create index if not exists moments_user_id_idx on moments (user_id, updated_at desc);
+create index if not exists moments_session_idx on moments (session_id);
+create index if not exists moments_embedding_hnsw
+  on moments using hnsw (embedding vector_cosine_ops)
+  with (m = 16, ef_construction = 64);
+create index if not exists moments_updated_idx on moments (updated_at desc);
+
+-- Extend feedback with optional meta for richer signals (e.g. dismiss reason, tokens)
+alter table if exists feedback 
+  add column if not exists meta jsonb default '{}'::jsonb;
+
+create index if not exists feedback_meta_gin on feedback using gin (meta);

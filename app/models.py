@@ -17,9 +17,28 @@ class FeedContext(BaseModel):
 
 class QueryRequest(BaseModel):
     user_id: Optional[str] = None
+    session_id: Optional[str] = None  # optional for backward compat + cohort
     workspace_key: Optional[str] = None
     limit: int = Field(default=10, ge=1, le=25)
     context: FeedContext = Field(default_factory=FeedContext)
+
+
+class SessionRequest(BaseModel):
+    user_id: Optional[str] = None
+    device_id: Optional[str] = None
+    workspace_key: Optional[str] = None
+
+
+class SessionResponse(BaseModel):
+    session_id: str
+    user_id: str
+    ok: bool = True
+
+
+class MomentRequest(BaseModel):
+    recent_prompts: list[str] = Field(default_factory=list)
+    mutes: Optional[list[str]] = None
+    prompt_summary: Optional[str] = None
 
 
 class QueryMeta(BaseModel):

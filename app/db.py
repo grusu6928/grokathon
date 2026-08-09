@@ -255,8 +255,12 @@ class FeedStore:
             n = conn.execute("SELECT count(*) AS c FROM feed_items").fetchone()
             count = int((n or {}).get("c") or 0)
             log.info("FeedStore: feed_items count=%s (no auto-seed)", count)
+            # Ensure social tables too
+            self._ensure_feeder_schema(conn)
+            conn.commit()
 
     def _ensure_schema(self, conn) -> None:
+        """Legacy feed_items + query_fingerprints etc from migrations_0001_init.sql."""
         exists = conn.execute(
             """
             SELECT EXISTS (
@@ -294,6 +298,34 @@ class FeedStore:
         sql = sql_path.read_text()
         conn.execute(sql)
         log.info("FeedStore: applied schema from %s", sql_path.name)
+
+    def _ensure_feeder_schema(self, conn) -> None:
+        """Feeder social tables (users, sessions, moments) + feedback meta. Idempotent."""
+        # The full DDL is in migrations_0001_init.sql (CREATE IF NOT EXISTS + indexes)
+        # Re-execute the feeder section or run targeted IF NOT EXISTS here for safety.
+        try:
+            # Ensure tables exist via the migration SQL (safe because of IF NOT EXISTS)
+            sql_path = next((p for p in _SCHEMA_CANDIDATES if p.is_file()), None)
+            if sql_path:
+                sql = sql_path.read_text()
+                # Extract only the feeder part or just re-run full (idempotent)
+                conn.execute(sql)
+                log.info("FeedStore: ensured feeder schema (users/sessions/moments)")
+            else:
+                log.warning("No schema file, falling back to inline feeder DDL")
+                for stmt in [
+                    "CREATE TABLE IF NOT EXISTS feeder_users (id TEXT PRIMARY KEY, handle TEXT, device_ids JSONB DEFAULT '[]', mutes JSONB DEFAULT '[]', muted_authors JSONB DEFAULT '[]', boosts JSONB DEFAULT '[]', created_at TIMESTAMPTZ DEFAULT now())",
+                    "CREATE INDEX IF NOT EXISTS feeder_users_handle_idx ON feeder_users (handle)",
+                    "CREATE TABLE IF NOT EXISTS feeder_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, workspace_key TEXT, device_id TEXT, created_at TIMESTAMPTZ DEFAULT now(), last_seen_at TIMESTAMPTZ DEFAULT now())",
+                    "CREATE INDEX IF NOT EXISTS feeder_sessions_user_id_idx ON feeder_sessions (user_id, last_seen_at DESC)",
+                    "CREATE TABLE IF NOT EXISTS moments (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_id TEXT, workspace_key TEXT, topic_tokens JSONB DEFAULT '[]', prompt_summary TEXT, embedding vector(1024), mutes JSONB DEFAULT '[]', updated_at TIMESTAMPTZ DEFAULT now())",
+                    "CREATE INDEX IF NOT EXISTS moments_user_id_idx ON moments (user_id, updated_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS moments_embedding_hnsw ON moments USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)",
+                    "ALTER TABLE IF EXISTS feedback ADD COLUMN IF NOT EXISTS meta JSONB DEFAULT '{}'::jsonb",
+                ]:
+                    conn.execute(stmt)
+        except Exception as e:
+            log.warning("feeder schema ensure skipped: %s", e)
 
     def _seed_fixtures(self, conn) -> None:
         from psycopg.types.json import Jsonb
@@ -595,6 +627,318 @@ class FeedStore:
         except Exception as e:
             log.exception("clear_catalog failed")
             raise RuntimeError(f"clear_catalog failed: {e}") from e
+
+    # -------------------------------------------------------------------------
+    # Feeder social / session backend methods
+    # -------------------------------------------------------------------------
+
+    def upsert_user(self, user_id: str, device_id: Optional[str] = None, handle: Optional[str] = None) -> dict[str, Any]:
+        """Ensure user row exists, update handle/device if provided."""
+        if not user_id:
+            user_id = str(uuid.uuid4())
+        row = {
+            "id": user_id,
+            "handle": handle or user_id[:12],
+            "device_ids": [device_id] if device_id else [],
+        }
+        if self._dsn is None:
+            log.info("memory mode: upsert_user %s", user_id)
+            return row
+        try:
+            from psycopg.types.json import Jsonb
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO feeder_users (id, handle, device_ids, created_at)
+                    VALUES (%(id)s, %(handle)s, %(device_ids)s::jsonb, now())
+                    ON CONFLICT (id) DO UPDATE SET
+                      handle = COALESCE(EXCLUDED.handle, feeder_users.handle),
+                      device_ids = (
+                        SELECT jsonb_agg(DISTINCT elem)
+                        FROM jsonb_array_elements(
+                          feeder_users.device_ids || EXCLUDED.device_ids
+                        ) AS elem
+                      )
+                    """,
+                    {
+                        "id": user_id,
+                        "handle": row["handle"],
+                        "device_ids": Jsonb(row["device_ids"]),
+                    },
+                )
+                conn.commit()
+            log.debug("upsert_user %s handle=%s", user_id, handle)
+            return row
+        except Exception as e:
+            log.warning("upsert_user failed: %s", e)
+            return row
+
+    def upsert_session(self, session_id: str, user_id: str, workspace_key: Optional[str] = None, device_id: Optional[str] = None) -> dict[str, Any]:
+        """Create or update session, ensure user exists."""
+        self.upsert_user(user_id, device_id=device_id)
+        if not session_id:
+            session_id = str(uuid.uuid4())
+        row = {
+            "id": session_id,
+            "user_id": user_id,
+            "workspace_key": workspace_key,
+            "device_id": device_id,
+        }
+        if self._dsn is None:
+            log.info("memory mode: upsert_session %s for user %s", session_id, user_id)
+            return row
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO feeder_sessions (id, user_id, workspace_key, device_id, created_at, last_seen_at)
+                    VALUES (%(id)s, %(user_id)s, %(workspace_key)s, %(device_id)s, now(), now())
+                    ON CONFLICT (id) DO UPDATE SET
+                      last_seen_at = now(),
+                      workspace_key = COALESCE(EXCLUDED.workspace_key, feeder_sessions.workspace_key),
+                      device_id = COALESCE(EXCLUDED.device_id, feeder_sessions.device_id)
+                    """,
+                    row,
+                )
+                conn.commit()
+            log.debug("upsert_session %s user=%s ws=%s", session_id, user_id, workspace_key)
+            return row
+        except Exception as e:
+            log.warning("upsert_session failed: %s", e)
+            return row
+
+    def touch_session(self, session_id: str) -> bool:
+        """Update last_seen_at. Returns True if session existed."""
+        if self._dsn is None:
+            return True
+        try:
+            with self._connect() as conn:
+                res = conn.execute(
+                    "UPDATE feeder_sessions SET last_seen_at = now() WHERE id = %s",
+                    (session_id,),
+                )
+                conn.commit()
+                return res.rowcount > 0
+        except Exception as e:
+            log.warning("touch_session failed: %s", e)
+            return False
+
+    def get_user_prefs(self, user_id: str) -> dict[str, Any]:
+        """Return mutes, muted_authors, boosts for user."""
+        if self._dsn is None:
+            return {"mutes": [], "muted_authors": [], "boosts": []}
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT mutes, muted_authors, boosts
+                    FROM feeder_users WHERE id = %s
+                    """,
+                    (user_id,),
+                ).fetchone()
+                if row:
+                    return {
+                        "mutes": row.get("mutes") or [],
+                        "muted_authors": row.get("muted_authors") or [],
+                        "boosts": row.get("boosts") or [],
+                    }
+                return {"mutes": [], "muted_authors": [], "boosts": []}
+        except Exception as e:
+            log.warning("get_user_prefs failed: %s", e)
+            return {"mutes": [], "muted_authors": [], "boosts": []}
+
+    def add_mute_tokens(self, user_id: str, tokens: list[str]) -> None:
+        """Append unique tokens to user's mutes."""
+        if not tokens or self._dsn is None:
+            return
+        try:
+            from psycopg.types.json import Jsonb
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO feeder_users (id, mutes)
+                    VALUES (%s, %s::jsonb)
+                    ON CONFLICT (id) DO UPDATE SET
+                      mutes = (
+                        SELECT jsonb_agg(DISTINCT elem)
+                        FROM jsonb_array_elements(
+                          feeder_users.mutes || EXCLUDED.mutes
+                        ) AS elem
+                      )
+                    """,
+                    (user_id, Jsonb(tokens)),
+                )
+                conn.commit()
+            log.info("add_mute_tokens user=%s tokens=%s", user_id, tokens)
+        except Exception as e:
+            log.warning("add_mute_tokens failed: %s", e)
+
+    def add_muted_author(self, user_id: str, handle: str) -> None:
+        """Add author handle to muted_authors."""
+        if not handle or self._dsn is None:
+            return
+        try:
+            from psycopg.types.json import Jsonb
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO feeder_users (id, muted_authors)
+                    VALUES (%s, %s::jsonb)
+                    ON CONFLICT (id) DO UPDATE SET
+                      muted_authors = (
+                        SELECT jsonb_agg(DISTINCT elem)
+                        FROM jsonb_array_elements(
+                          feeder_users.muted_authors || EXCLUDED.muted_authors
+                        ) AS elem
+                      )
+                    """,
+                    (user_id, Jsonb([handle.lstrip("@")])),
+                )
+                conn.commit()
+            log.info("add_muted_author user=%s handle=%s", user_id, handle)
+        except Exception as e:
+            log.warning("add_muted_author failed: %s", e)
+
+    def upsert_moment(
+        self,
+        user_id: str,
+        session_id: Optional[str] = None,
+        workspace_key: Optional[str] = None,
+        topic_tokens: list[str] | None = None,
+        prompt_summary: Optional[str] = None,
+        embedding: list[float] | None = None,
+        mutes: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Upsert live work moment for cohort matching."""
+        if not user_id:
+            return {}
+        moment_id = f"mom-{user_id}-{session_id or 'global'}"[:60]
+        row = {
+            "id": moment_id,
+            "user_id": user_id,
+            "session_id": session_id,
+            "workspace_key": workspace_key,
+            "topic_tokens": topic_tokens or [],
+            "prompt_summary": prompt_summary,
+            "mutes": mutes or [],
+        }
+        if self._dsn is None:
+            log.debug("memory upsert_moment for %s", user_id)
+            return row
+        try:
+            from psycopg.types.json import Jsonb
+            vec = _vec_literal(embedding)
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO moments (id, user_id, session_id, workspace_key, topic_tokens, prompt_summary, embedding, mutes, updated_at)
+                    VALUES (%(id)s, %(user_id)s, %(session_id)s, %(workspace_key)s, %(topic_tokens)s::jsonb, %(prompt_summary)s, %(embedding)s::vector, %(mutes)s::jsonb, now())
+                    ON CONFLICT (id) DO UPDATE SET
+                      topic_tokens = EXCLUDED.topic_tokens,
+                      prompt_summary = EXCLUDED.prompt_summary,
+                      embedding = COALESCE(EXCLUDED.embedding, moments.embedding),
+                      mutes = EXCLUDED.mutes,
+                      updated_at = now()
+                    """,
+                    {
+                        "id": moment_id,
+                        "user_id": user_id,
+                        "session_id": session_id,
+                        "workspace_key": workspace_key,
+                        "topic_tokens": Jsonb(row["topic_tokens"]),
+                        "prompt_summary": prompt_summary or "",
+                        "embedding": vec,
+                        "mutes": Jsonb(row["mutes"]),
+                    },
+                )
+                conn.commit()
+            log.debug("upsert_moment id=%s user=%s tokens=%s", moment_id, user_id, len(row["topic_tokens"]))
+            return row
+        except Exception as e:
+            log.warning("upsert_moment failed: %s", e)
+            return row
+
+    def find_similar_moments(
+        self,
+        embedding: list[float] | None = None,
+        topic_tokens: list[str] | None = None,
+        exclude_user_id: Optional[str] = None,
+        limit: int = 8,
+        max_age_hours: int = 6,
+    ) -> list[dict[str, Any]]:
+        """Find similar live moments for cohort. Prefer embedding cosine, fallback token overlap."""
+        if self._dsn is None:
+            return []
+        try:
+            with self._connect() as conn:
+                params = []
+                sql = """
+                    SELECT user_id, session_id, topic_tokens, prompt_summary,
+                           (1 - (embedding <=> %s::vector)) as sim
+                    FROM moments
+                    WHERE updated_at > now() - (%s || ' hours')::interval
+                """
+                params.extend([_vec_literal(embedding) or "[0]", max_age_hours])
+                if exclude_user_id:
+                    sql += " AND user_id != %s"
+                    params.append(exclude_user_id)
+                sql += " ORDER BY embedding <=> %s::vector LIMIT %s"
+                params.extend([_vec_literal(embedding) or "[0]", limit])
+                rows = conn.execute(sql, params).fetchall()
+                out = []
+                for r in rows:
+                    sim = float(r.get("sim") or 0.0)
+                    if sim < 0.3 and topic_tokens:  # fallback token overlap
+                        sim = self._token_overlap(r.get("topic_tokens") or [], topic_tokens)
+                    out.append({
+                        "user_id": r["user_id"],
+                        "session_id": r.get("session_id"),
+                        "topic_tokens": r.get("topic_tokens") or [],
+                        "sim": round(sim, 3),
+                    })
+                return out[:limit]
+        except Exception as e:
+            log.warning("find_similar_moments failed: %s", e)
+            return []
+
+    def _token_overlap(self, a: list[str], b: list[str]) -> float:
+        if not a or not b:
+            return 0.0
+        sa = set(str(t).lower() for t in a)
+        sb = set(str(t).lower() for t in b)
+        inter = len(sa & sb)
+        return inter / max(len(sa | sb), 1)
+
+    def items_engaged_by_users(
+        self, user_ids: list[str], actions: list[str] | None = None, limit: int = 30, hours: int = 24
+    ) -> list[dict[str, Any]]:
+        """Items engaged by cohort users (from feedback + feed_items)."""
+        if not user_ids:
+            return []
+        actions = actions or ["store", "context", "use"]
+        if self._dsn is None:
+            return []
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT ON (fi.id)
+                      fi.id, fi.title, fi.body_md, fi.provenance, fi.embedding,
+                      fb.action, fb.meta
+                    FROM feedback fb
+                    JOIN feed_items fi ON fi.id = fb.item_id
+                    WHERE fb.user_id = ANY(%s)
+                      AND fb.action = ANY(%s)
+                      AND fb.created_at > now() - (%s || ' hours')::interval
+                    ORDER BY fi.id, fb.created_at DESC
+                    LIMIT %s
+                    """,
+                    (user_ids, actions, hours, limit),
+                ).fetchall()
+                return [_row_to_item(dict(r)) for r in rows]
+        except Exception as e:
+            log.warning("items_engaged_by_users failed: %s", e)
+            return []
 
 
 

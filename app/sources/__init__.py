@@ -14,6 +14,7 @@ from app.sources.catalog import (
 from app.sources.x_search import build_search_query, search_x, search_x_sync
 from app.sources.search_terms import curate_search_terms
 from app.sources.x_api import fetch_x_posts
+# mixer imported directly in routes.py to avoid circulars
 
 __all__ = [
     "build_search_query",

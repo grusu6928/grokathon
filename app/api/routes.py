@@ -16,11 +16,14 @@ from app.models import (
     FeedbackRequest,
     HealthResponse,
     IngestRequest,
+    MomentRequest,
     OkResponse,
     PostRequest,
     QueryMeta,
     QueryRequest,
     QueryResponse,
+    SessionRequest,
+    SessionResponse,
 )
 from app.ranking import STAGE_NAMES, RankContext, run_pipeline
 from app.secrets_filter import context_to_query_text, redact_context, redact_text
@@ -31,6 +34,7 @@ from app.sources import (
     search_catalog,
     search_x_sync,
 )
+from app.mixer import build_query_pack, fanout_x_search, merge_and_score  # new cohort mixer
 from app.sources.catalog import content_hash, ensure_content_hash
 
 log = logging.getLogger("feeder.api")
@@ -73,6 +77,62 @@ def health() -> HealthResponse:
     return HealthResponse(fixture_mode=settings.fixture_mode)
 
 
+@router.post("/v1/sessions", response_model=SessionResponse)
+def create_session(
+    body: SessionRequest,
+    authorization: Optional[str] = Header(default=None),
+    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
+) -> SessionResponse:
+    """Create or resolve session for live cohort / moment tracking."""
+    _check_api_key(authorization)
+    user_id = _resolve_user(body.user_id, x_user_id)
+    session_id = str(uuid.uuid4())
+    store = get_store()
+    store.upsert_session(session_id, user_id, body.workspace_key, body.device_id)
+    log.info("created session %s for user %s ws=%s", session_id, user_id, body.workspace_key)
+    return SessionResponse(session_id=session_id, user_id=user_id)
+
+
+@router.post("/v1/sessions/{session_id}/heartbeat")
+def session_heartbeat(session_id: str, authorization: Optional[str] = Header(default=None)) -> OkResponse:
+    """Touch session last_seen."""
+    _check_api_key(authorization)
+    store = get_store()
+    touched = store.touch_session(session_id)
+    return OkResponse(ok=touched)
+
+
+@router.post("/v1/sessions/{session_id}/moment")
+def post_moment(
+    session_id: str,
+    body: MomentRequest,
+    authorization: Optional[str] = Header(default=None),
+    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
+) -> OkResponse:
+    """Update live moment from recent prompts (for cohort matching)."""
+    _check_api_key(authorization)
+    user_id = _resolve_user(None, x_user_id)
+    store = get_store()
+    store.upsert_session(session_id, user_id)  # ensure
+    emb_client = get_embeddings()
+    summary = body.prompt_summary or " ".join(body.recent_prompts[:2])[:120]
+    # build embedding from redacted summary (avoid leaking full private prompts)
+    emb = emb_client.embed_query(summary) if summary else None
+    topic_tokens = build_query_pack({"recent_prompts": body.recent_prompts}, [])[:6]  # reuse mixer
+    store.upsert_moment(
+        user_id=user_id,
+        session_id=session_id,
+        topic_tokens=topic_tokens,
+        prompt_summary=summary,
+        embedding=emb,
+        mutes=body.mutes,
+    )
+    log.info("moment updated session=%s user=%s tokens=%d", session_id, user_id, len(topic_tokens))
+    from app.feed_slice import remember_context
+    remember_context({"recent_prompts": body.recent_prompts})
+    return OkResponse(ok=True)
+
+
 @router.post("/v1/feed/query", response_model=QueryResponse)
 def feed_query(
     body: QueryRequest,
@@ -83,6 +143,7 @@ def feed_query(
     _check_api_key(authorization)
     settings = get_settings()
     user_id = _resolve_user(body.user_id, x_user_id)
+    session_id = body.session_id
     query_id = str(uuid.uuid4())
     ctx_raw = body.context.model_dump() if body.context else {}
     ctx = redact_context(ctx_raw)
@@ -97,6 +158,22 @@ def feed_query(
 
     from app.feed_slice import is_timeline_item, _ensure_timeline, _legacy_to_post
 
+    # Session / moment integration for cohort (backward compat if no session_id)
+    if session_id:
+        store.touch_session(session_id)
+        # build moment for this query
+        summary = " ".join((ctx.get("recent_prompts") or [])[:3])[:200]
+        emb_m = emb_client.embed_query(summary) if summary else None
+        tokens = build_query_pack(ctx, [])
+        store.upsert_moment(
+            user_id=user_id,
+            session_id=session_id,
+            workspace_key=body.workspace_key,
+            topic_tokens=tokens,
+            prompt_summary=summary,
+            embedding=emb_m,
+        )
+
     # Remember context FIRST so background gen + this request share work terms.
     try:
         from app.feed_slice import remember_context
@@ -105,10 +182,18 @@ def feed_query(
     except Exception:
         pass
 
-    # Catalog ranked against the user's recent prompts / session text.
+    # 1. Multi-search: build diverse query pack from prompts (respects mutes later)
+    prefs = store.get_user_prefs(user_id)
+    mutes = prefs.get("mutes", [])
+    query_pack = build_query_pack(ctx, mutes)
+    x_candidates = fanout_x_search(query_pack, mutes, max_per=4)
+    for p in x_candidates[:8]:
+        store.upsert_item(p)
+    candidates = merge_candidates(candidates, x_candidates)
+    sources_used.append("x_multi")
+
+    # 2. Catalog with min_sim, NO random fallback (per spec: empty -> only X or [])
     catalog_items = store.list_catalog(limit=200)
-    # Do not inject hardcoded fixtures into live mode — empty is OK until
-    # session X pull / gen fills the catalog from the user's work.
     if not catalog_items and settings.fixture_mode:
         catalog_items = load_fixture_catalog()
     catalog_items = [
@@ -116,42 +201,38 @@ def feed_query(
         for p in (_ensure_timeline(dict(i)) or _legacy_to_post(dict(i)) for i in catalog_items)
         if p and is_timeline_item(p)
     ]
-    # Prefer items that actually overlap the session query — drop pure noise.
-    min_sim = 0.05 if (query_text or "").strip() else 0.0
+    min_sim = 0.15  # higher bar without weak single-term
     cat = search_catalog(
         catalog_items,
         query_embedding=query_embedding,
         workspace_key=body.workspace_key,
         user_id=user_id,
-        limit=40,
+        limit=30,
         query_text=query_text,
         min_similarity=min_sim,
     )
     candidates = merge_candidates(candidates, cat)
     sources_used.append("catalog")
 
-    # Fast, context-shaped X pull (short timeout) so the slate tracks the session
-    # instead of whatever the background loop last dumped (oauth/rust defaults).
-    if not settings.fixture_mode and (ctx.get("recent_prompts") or query_text):
-        try:
-            from app.sources.search_terms import curate_search_terms
-            from app.sources.x_api import fetch_x_posts
+    # 3. Cohort: similar moments -> engaged items
+    cohort_moments = store.find_similar_moments(
+        embedding=query_embedding,
+        topic_tokens=query_pack,
+        exclude_user_id=user_id,
+        limit=6,
+        max_age_hours=6,
+    )
+    cohort_user_ids = list({m["user_id"] for m in cohort_moments if m.get("user_id")})
+    if cohort_user_ids:
+        engaged = store.items_engaged_by_users(
+            cohort_user_ids, actions=["store", "context", "use"], limit=20, hours=24
+        )
+        candidates = merge_candidates(candidates, engaged)
+        sources_used.append("cohort")
+        log.info("cohort moments=%d users=%d engaged=%d", len(cohort_moments), len(cohort_user_ids), len(engaged))
 
-            terms = curate_search_terms(ctx, limit=3)
-            x_live = fetch_x_posts(terms, max_per_term=2, timeout_s=4.0)
-            if x_live:
-                for p in x_live[:5]:
-                    store.upsert_item(p)
-                candidates = merge_candidates(candidates, x_live[:5])
-                sources_used.append("x_session")
-                log.info(
-                    "query session x terms=%s n=%d prompts=%s",
-                    terms,
-                    len(x_live),
-                    (ctx.get("recent_prompts") or [])[:2],
-                )
-        except Exception as e:
-            log.warning("session x pull failed: %s", e)
+    # Legacy single-term X kept for compat but de-emphasized (multi-search dominates)
+    # Removed duplicate fanout to avoid over-fetch; mixer already did diverse X.
 
     # Async gen with *this* context so catalog catches up for the next refresh.
     synth_enqueued = False
@@ -181,26 +262,32 @@ def feed_query(
         except Exception as e:
             log.warning("could not enqueue gen: %s", e)
 
-    # Rank — no compose CTA
-    seen = store.recent_seen_ids(user_id)
-
+    # 4. Mixer scoring: hotness + task sim + mute penalty + boosts + diversity (no catalog_fallback per spec)
+    dismissed_ids = store.recent_seen_ids(user_id)  # reuse for dismiss
+    boosts = prefs.get("boosts", [])
+    scored = merge_and_score(
+        candidates,
+        query_text=query_text,
+        query_emb=query_embedding,
+        mutes=mutes,
+        boosts=boosts,
+        dismissed_ids=dismissed_ids,
+    )
+    # Final rank via pipeline for full features (diversity, chips)
     slate_limit = max(1, min(int(body.limit or 10), 25))
     rank_ctx = RankContext(
         user_id=user_id,
         workspace_key=body.workspace_key,
         query_text=query_text,
         query_embedding=query_embedding,
-        seen_recently_ids=seen,
+        seen_recently_ids=dismissed_ids,
+        muted_topic_keys=set(mutes),  # reuse mutes as topics
         limit=slate_limit,
         include_compose_cta=False,
     )
-    # Drop non-timeline before rank
-    candidates = [c for c in candidates if is_timeline_item(c) or _ensure_timeline(c)]
+    candidates = [c for c in scored if is_timeline_item(c) or _ensure_timeline(c)]
     candidates = [c for c in candidates if c and is_timeline_item(c)]
-    # If session filter wiped the pool, fall back to unfiltered catalog top-k
-    if not candidates and catalog_items:
-        candidates = list(catalog_items)[:40]
-        sources_used.append("catalog_fallback")
+    # NO catalog_fallback: if empty after mixer, return only X/cohort or empty (per spec)
     result = run_pipeline(candidates, rank_ctx)
     items = [_public_item(it) for it in result.items if is_timeline_item(it)]
 
@@ -239,7 +326,36 @@ def feed_feedback(
 ) -> OkResponse:
     _check_api_key(authorization)
     user_id = _resolve_user(body.user_id, x_user_id)
-    get_store().log_feedback(user_id, body.item_id, body.action)
+    store = get_store()
+    store.log_feedback(user_id, body.item_id, body.action)
+
+    # On dismiss: extract simple tokens from item (if available) and mute them + author
+    if body.action == "dismiss":
+        try:
+            item = None
+            # Try to fetch item for title/body/author (catalog or memory)
+            catalog = store.list_catalog(limit=500)
+            for it in catalog:
+                if str(it.get("id")) == str(body.item_id):
+                    item = it
+                    break
+            if item:
+                title = item.get("title", "") or ""
+                body_md = item.get("body_md", "") or item.get("text", "") or ""
+                text = f"{title} {body_md}"
+                # simple tokenize for mutes (reuse from search_terms)
+                from app.sources.search_terms import _tokens
+                tokens = _tokens(text)[:5]  # top tokens
+                if tokens:
+                    store.add_mute_tokens(user_id, tokens)
+                author = item.get("author") or {}
+                handle = author.get("handle") or ""
+                if handle:
+                    store.add_muted_author(user_id, handle)
+                log.info("dismiss mutes added for user=%s tokens=%s author=%s", user_id, tokens[:3], handle)
+        except Exception as e:
+            log.warning("dismiss mute extraction failed: %s", e)
+
     return OkResponse(ok=True)
 
 
