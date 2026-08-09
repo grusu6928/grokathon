@@ -15,8 +15,15 @@ _STOP = {
 
 # X recent search treats bare FOO: as operators — strip those.
 _BAD_OP = re.compile(r"[:\"'()\[\]{}]")
-_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{2,40}")
+# Allow short tech acronyms (LLM, API, RLS, GPU…) — 2+ chars alnum.
+_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{1,40}")
 _CAMEL = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\W|$)|\d+")
+# Keep these even if short / in stop-adjacent forms
+_KEEP = {
+    "llm", "llms", "gpt", "api", "apis", "rls", "gpu", "cpu", "tui", "cli",
+    "oauth", "jwt", "sql", "http", "tcp", "rpc", "sdk", "ide", "ci", "cd",
+    "rag", "nlp", "ml", "ai", "db", "ux", "ui", "ios", "wasm", "k8s",
+}
 
 
 def _clean_phrase(s: str) -> str:
@@ -28,14 +35,21 @@ def _clean_phrase(s: str) -> str:
 def _tokens(s: str) -> list[str]:
     out = []
     for t in _TOKEN.findall(s):
-        tl = t.lower()
-        if tl in _STOP or t.isdigit() or len(t) < 3:
+        tl = t.lower().rstrip("s") if len(t) > 3 else t.lower()
+        # normalize trailing plural for keep-list check
+        keep = t.lower() in _KEEP or tl in _KEEP
+        if not keep and (t.lower() in _STOP or t.isdigit() or len(t) < 3):
+            continue
+        if keep and len(t) < 2:
             continue
         # split CamelCase Error names into words for search
         parts = _CAMEL.findall(t)
-        if len(parts) > 1 and any(c.isupper() for c in t):
+        if len(parts) > 1 and any(c.isupper() for c in t) and not keep:
             for p in parts:
-                if len(p) >= 3 and p.lower() not in _STOP:
+                pl = p.lower()
+                if pl in _STOP and pl not in _KEEP:
+                    continue
+                if len(p) >= 2:
                     out.append(p)
         else:
             out.append(t)
@@ -72,7 +86,8 @@ def curate_search_terms(
     if isinstance(prompts, str):
         prompts = [prompts]
     for p in prompts[:5]:
-        add_phrase(str(p)[:160], max_words=6)
+        # Prefer keeping the full technical phrase (e.g. "how LLMs work")
+        add_phrase(str(p)[:160], max_words=8)
 
     diff = (ctx.get("diff_summary") or "").strip()
     if diff:
