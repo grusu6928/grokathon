@@ -28,6 +28,10 @@ _SCHEMA_CANDIDATES = [
     / "0001_init.sql",
 ]
 
+_JAMS_SCHEMA_CANDIDATES = [
+    Path(__file__).resolve().parents[1] / "migrations_0002_jams.sql",
+]
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -291,6 +295,7 @@ class FeedStore:
                 )
             except Exception as e:
                 log.warning("source_type constraint update skipped: %s", e)
+            self._ensure_jams_schema(conn)
             return
         sql_path = next((p for p in _SCHEMA_CANDIDATES if p.is_file()), None)
         if not sql_path:
@@ -298,6 +303,30 @@ class FeedStore:
         sql = sql_path.read_text()
         conn.execute(sql)
         log.info("FeedStore: applied schema from %s", sql_path.name)
+        self._ensure_jams_schema(conn)
+
+    def _ensure_jams_schema(self, conn) -> None:
+        """Apply jam multiplayer tables if missing. Never raise — jam is optional."""
+        try:
+            exists = conn.execute(
+                """
+                SELECT EXISTS (
+                  SELECT 1 FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'jams'
+                ) AS e
+                """
+            ).fetchone()
+            if exists and exists.get("e"):
+                return
+            sql_path = next((p for p in _JAMS_SCHEMA_CANDIDATES if p.is_file()), None)
+            if not sql_path:
+                log.debug("jams schema SQL not found; skipping")
+                return
+            sql = sql_path.read_text()
+            conn.execute(sql)
+            log.info("FeedStore: applied jams schema from %s", sql_path.name)
+        except Exception as e:
+            log.warning("jams schema ensure skipped: %s", e)
 
     def _ensure_feeder_schema(self, conn) -> None:
         """Feeder social tables (users, sessions, moments) + feedback meta. Idempotent."""

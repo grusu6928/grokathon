@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl \
 COPY pyproject.toml README.md ./
 COPY app ./app
 COPY scripts ./scripts
+COPY migrations_0001_init.sql migrations_0002_jams.sql migrations_0003_jam_runtime.sql ./
 
 RUN pip install --upgrade pip && pip install .
 

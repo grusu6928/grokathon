@@ -69,6 +69,18 @@ def ensure_content_hash(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _item_workspace_key(item: dict[str, Any]) -> str | None:
+    """Resolve workspace_key from top-level or nested feed.workspace_key."""
+    ws = item.get("workspace_key")
+    if ws is None or ws == "":
+        feed = item.get("feed")
+        if isinstance(feed, dict):
+            ws = feed.get("workspace_key")
+    if ws is None or ws == "":
+        return None
+    return str(ws)
+
+
 def filter_visible(
     items: Iterable[dict[str, Any]],
     *,
@@ -79,7 +91,12 @@ def filter_visible(
 
     Workspace: keep items whose workspace_key is null OR matches the request
     (same semantics as match_feed_items in SQL).
+
+    ``jam:{id}`` keys use exact string equality only (no prefix match), so
+    ``jam:j_abc`` never collides with ``jam:j_abcd`` or ``repo:…``. Nested
+    ``feed.workspace_key`` is honored when top-level is unset.
     """
+    req_ws = str(workspace_key) if workspace_key is not None and workspace_key != "" else None
     out: list[dict[str, Any]] = []
     for it in items:
         if not isinstance(it, dict):
@@ -89,8 +106,8 @@ def filter_visible(
         if uid is not None and uid != "":
             if user_id is None or uid != user_id:
                 continue
-        ws = it.get("workspace_key")
-        if workspace_key is not None and ws is not None and ws != "" and ws != workspace_key:
+        ws = _item_workspace_key(it)
+        if req_ws is not None and ws is not None and ws != req_ws:
             continue
         out.append(it)
     return out
@@ -297,6 +314,7 @@ __all__ = [
     "content_hash_for_item",
     "ensure_content_hash",
     "filter_visible",
+    "_item_workspace_key",
     "search_catalog",
     "load_fixture_catalog",
     "merge_candidates",

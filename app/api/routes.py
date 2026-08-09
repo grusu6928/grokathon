@@ -74,7 +74,7 @@ def _public_item(item: dict[str, Any]) -> dict[str, Any]:
 def health() -> HealthResponse:
     settings = get_settings()
     # fixture_mode = forced offline path; memory store is OK for live X/synth
-    return HealthResponse(fixture_mode=settings.fixture_mode)
+    return HealthResponse(fixture_mode=settings.fixture_mode, jams=True)
 
 
 @router.post("/v1/sessions", response_model=SessionResponse)
@@ -149,6 +149,12 @@ def feed_query(
     ctx = redact_context(ctx_raw)
     query_text = context_to_query_text(ctx)
 
+    # Jam workspace: force workspace_key = jam:{jam_id}
+    workspace_key = body.workspace_key
+    jam_id = getattr(body, "jam_id", None) or None
+    if jam_id:
+        workspace_key = f"jam:{jam_id}"
+
     store = get_store()
     emb_client = get_embeddings()
     query_embedding = emb_client.embed_query(query_text) if query_text else None
@@ -205,7 +211,7 @@ def feed_query(
     cat = search_catalog(
         catalog_items,
         query_embedding=query_embedding,
-        workspace_key=body.workspace_key,
+        workspace_key=workspace_key,
         user_id=user_id,
         limit=30,
         query_text=query_text,
@@ -229,10 +235,54 @@ def feed_query(
         )
         candidates = merge_candidates(candidates, engaged)
         sources_used.append("cohort")
-        log.info("cohort moments=%d users=%d engaged=%d", len(cohort_moments), len(cohort_user_ids), len(engaged))
+        log.info(
+            "cohort moments=%d users=%d engaged=%d",
+            len(cohort_moments),
+            len(cohort_user_ids),
+            len(engaged),
+        )
 
-    # Legacy single-term X kept for compat but de-emphasized (multi-search dominates)
-    # Removed duplicate fanout to avoid over-fetch; mixer already did diverse X.
+    # Jam multiplayer: merge snapshot_feed_hint into candidates before rank.
+    # Normalize to timeline items (user_post fallback) so rank keeps them.
+    if jam_id:
+        try:
+            from app.jam.store import get_jam_store
+
+            hints = get_jam_store().snapshot_feed_hint(jam_id)
+            jam_ws = workspace_key or f"jam:{jam_id}"
+            hint_items: list[dict[str, Any]] = []
+            for h in hints or []:
+                if not isinstance(h, dict):
+                    continue
+                row = dict(h)
+                row["workspace_key"] = jam_ws
+                feed = row.get("feed") if isinstance(row.get("feed"), dict) else {}
+                feed = dict(feed)
+                feed["workspace_key"] = jam_ws
+                row["feed"] = feed
+                p = _ensure_timeline(row) or _legacy_to_post(row)
+                if not p:
+                    # last-resort coerce so seed titles still surface
+                    p = dict(row)
+                    p.setdefault("source_type", p.get("kind") or "user_post")
+                    p.setdefault("kind", p["source_type"])
+                    if not p.get("text"):
+                        p["text"] = p.get("body_md") or p.get("title") or ""
+                    if not p.get("body_md"):
+                        p["body_md"] = p["text"]
+                if p.get("source_type") not in ("x_post", "synthetic_post", "user_post"):
+                    p["source_type"] = "user_post"
+                    p["kind"] = "user_post"
+                if p and (is_timeline_item(p) or p.get("kind") == "user_post"):
+                    hint_items.append(p)
+            if hint_items:
+                candidates = merge_candidates(candidates, hint_items)
+        except KeyError:
+            log.warning("jam_id %s not found for feed query", jam_id)
+        except Exception:
+            log.exception("jam seed merge failed")
+        if "jam" not in sources_used:
+            sources_used.append("jam")
 
     # Async gen with *this* context so catalog catches up for the next refresh.
     synth_enqueued = False
@@ -243,7 +293,7 @@ def feed_query(
             from app.feed_slice import generate_feed_slice
 
             ctx_copy = dict(ctx)
-            ws = body.workspace_key
+            ws = workspace_key
 
             def _bg() -> None:
                 try:
@@ -277,7 +327,7 @@ def feed_query(
     slate_limit = max(1, min(int(body.limit or 10), 25))
     rank_ctx = RankContext(
         user_id=user_id,
-        workspace_key=body.workspace_key,
+        workspace_key=workspace_key,
         query_text=query_text,
         query_embedding=query_embedding,
         seen_recently_ids=dismissed_ids,
@@ -285,11 +335,27 @@ def feed_query(
         limit=slate_limit,
         include_compose_cta=False,
     )
-    candidates = [c for c in scored if is_timeline_item(c) or _ensure_timeline(c)]
-    candidates = [c for c in candidates if c and is_timeline_item(c)]
-    # NO catalog_fallback: if empty after mixer, return only X/cohort or empty (per spec)
+
+    # Drop non-timeline before rank (jam seeds may be user_post — keep those)
+    def _keep(c: dict[str, Any]) -> bool:
+        if not c:
+            return False
+        if is_timeline_item(c):
+            return True
+        t = _ensure_timeline(c)
+        if t and is_timeline_item(t):
+            c.update(t)
+            return True
+        # jam seed user posts
+        k = (c.get("kind") or c.get("source_type") or "").lower()
+        return k in ("user_post", "x_post", "synthetic_post") or bool(
+            (c.get("provenance") or {}).get("jam_seed")
+        )
+
+    # Mixer output first; no catalog_fallback (empty after mixer = only X/cohort/jam)
+    candidates = [c for c in scored if _keep(c)]
     result = run_pipeline(candidates, rank_ctx)
-    items = [_public_item(it) for it in result.items if is_timeline_item(it)]
+    items = [_public_item(it) for it in result.items if _keep(it)]
 
     # Ensure kind is set for TUI clients that prefer `kind` over `source_type`
     for it in items:

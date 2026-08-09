@@ -79,6 +79,13 @@ class Settings(BaseSettings):
     feeder_enable_voice: bool = True
     feeder_fixture_mode: bool = False
 
+    # Jam multiplayer
+    public_base_url: str = Field(
+        default="http://127.0.0.1:8787",
+        validation_alias=AliasChoices("PUBLIC_BASE_URL", "JAM_PUBLIC_URL"),
+    )
+    jam_idle_seconds: int = 30
+
     @property
     def fixture_mode(self) -> bool:
         """Forced only via FEEDER_FIXTURE_MODE=1. Live if X bearer or xAI present."""

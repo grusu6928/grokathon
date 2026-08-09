@@ -19,6 +19,7 @@ class QueryRequest(BaseModel):
     user_id: Optional[str] = None
     session_id: Optional[str] = None  # optional for backward compat + cohort
     workspace_key: Optional[str] = None
+    jam_id: Optional[str] = None
     limit: int = Field(default=10, ge=1, le=25)
     context: FeedContext = Field(default_factory=FeedContext)
 
@@ -93,3 +94,73 @@ class HealthResponse(BaseModel):
     service: str = "feeder"
     version: str = "0.1.0"
     fixture_mode: bool = False
+    jams: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Jam models
+# ---------------------------------------------------------------------------
+
+PlaneStatus = Literal[
+    "connecting",
+    "idle",
+    "prompting",
+    "thinking",
+    "streaming",
+    "tool",
+    "awaiting_perm",
+    "compacting",
+    "error",
+    "offline",
+]
+
+
+class JamSeed(BaseModel):
+    work_context: dict[str, Any] = Field(default_factory=dict)  # recent_prompts etc
+    items: list[dict[str, Any]] = Field(default_factory=list)  # personal slate FeedItems
+
+
+class CreateJamRequest(BaseModel):
+    title: str = "jam"
+    origin: str = "host"
+    display_name: Optional[str] = None
+    local_session_id: Optional[str] = None
+    user_id: Optional[str] = None
+    seed: JamSeed = Field(default_factory=JamSeed)
+
+
+class JoinJamRequest(BaseModel):
+    origin: str
+    token: str  # also accept header
+    display_name: Optional[str] = None
+    local_session_id: Optional[str] = None
+    user_id: Optional[str] = None
+    seed: JamSeed = Field(default_factory=JamSeed)
+
+
+class StreamEventIn(BaseModel):
+    seq: Optional[int] = None
+    ts: Optional[float] = None
+    kind: str
+    session_update: Optional[str] = None
+    title: Optional[str] = None
+    text: Optional[str] = None
+    tool: Optional[dict[str, Any]] = None
+    payload: Optional[dict[str, Any]] = None
+    content_hash: Optional[str] = None
+    local_session_id: Optional[str] = None
+
+
+class StreamBatchRequest(BaseModel):
+    token: Optional[str] = None
+    events: list[StreamEventIn] = Field(default_factory=list)
+
+
+class LeaveJamRequest(BaseModel):
+    token: Optional[str] = None
+    plane_id: str
+
+
+class InvitePostRequest(BaseModel):
+    token: Optional[str] = None
+    text: Optional[str] = None  # optional override; else server composes
