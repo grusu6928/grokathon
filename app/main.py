@@ -41,20 +41,36 @@ def _startup() -> None:
         bool(settings.x_bearer_token),
         bool(settings.xai_api_key),
     )
-    # Warm catalog with real X + synth in background (never block boot long)
-    if not settings.fixture_mode and settings.feeder_role == "api":
+    # Continuous catalog generation — feed keeps growing while the API is up.
+    if not settings.fixture_mode:
         import threading
+        import time
 
-        def _warm() -> None:
+        log = logging.getLogger("feeder")
+
+        def _loop() -> None:
+            from app.feed_slice import generate_feed_slice
+
+            interval = int(os.environ.get("FEEDER_WORKER_INTERVAL_S", "40"))
+            # Immediate warm so first TUI open hits real posts
             try:
-                from app.feed_slice import generate_feed_slice
-
                 stats = generate_feed_slice(synth=settings.feeder_enable_synth)
-                logging.getLogger("feeder").info("startup warm %s", stats)
+                log.info("startup warm %s", stats)
             except Exception:
-                logging.getLogger("feeder").exception("startup warm failed")
+                log.exception("startup warm failed")
+            while True:
+                time.sleep(max(15, interval))
+                try:
+                    stats = generate_feed_slice(synth=settings.feeder_enable_synth)
+                    log.info("feed tick %s", stats)
+                except Exception:
+                    log.exception("feed tick failed")
 
-        threading.Thread(target=_warm, name="feeder-warm", daemon=True).start()
+        threading.Thread(target=_loop, name="feeder-gen-loop", daemon=True).start()
+        log.info(
+            "feeder-gen-loop started interval=%ss",
+            os.environ.get("FEEDER_WORKER_INTERVAL_S", "40"),
+        )
 
 
 def run() -> None:

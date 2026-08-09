@@ -97,7 +97,8 @@ def feed_query(
 
     from app.feed_slice import is_timeline_item, _ensure_timeline, _legacy_to_post
 
-    # Catalog only (worker warms X + synth). Never block on LLM here.
+    # Catalog is the fast path. Background gen-loop keeps it warm with X + synth.
+    # Never block the TUI on live X/LLM during /v1/feed/query.
     catalog_items = store.list_catalog(limit=200)
     if not catalog_items:
         catalog_items = load_fixture_catalog()
@@ -117,25 +118,34 @@ def feed_query(
     candidates = merge_candidates(candidates, cat)
     sources_used.append("catalog")
 
-    # Live X on every query when not forced fixture (catalog still preferred after warm)
+    # Kick a non-blocking slice generation so the feed keeps growing.
+    # Skip when fixture mode or catalog is already huge this tick.
+    synth_enqueued = False
     if not settings.fixture_mode:
         try:
-            from app.sources.search_terms import curate_search_terms
-            from app.sources.x_api import fetch_x_posts
+            import threading
 
-            terms = curate_search_terms(ctx)
-            x_items = fetch_x_posts(terms, max_per_term=5)
-            if not x_items and settings.xai_api_key:
-                raw = search_x_sync(ctx, limit=8)
-                x_items = [p for p in (_legacy_to_post(r) for r in raw) if p]
-            if x_items:
-                for p in x_items:
-                    store.upsert_item(p)
-                candidates = merge_candidates(candidates, x_items)
-                sources_used.append("x_api")
-                log.info("query live x_posts=%d terms=%s", len(x_items), terms[:3])
+            from app.feed_slice import generate_feed_slice
+
+            ctx_copy = dict(ctx)
+            ws = body.workspace_key
+
+            def _bg() -> None:
+                try:
+                    stats = generate_feed_slice(
+                        ctx_copy,
+                        workspace_key=ws,
+                        synth=settings.feeder_enable_synth,
+                    )
+                    log.info("query-triggered gen %s", stats)
+                except Exception:
+                    log.exception("query-triggered gen failed")
+
+            threading.Thread(target=_bg, name="feeder-query-gen", daemon=True).start()
+            synth_enqueued = True
+            sources_used.append("gen_async")
         except Exception as e:
-            log.warning("inline x fetch failed: %s", e)
+            log.warning("could not enqueue gen: %s", e)
 
     # Rank — no compose CTA
     seen = store.recent_seen_ids(user_id)
@@ -154,8 +164,19 @@ def feed_query(
     result = run_pipeline(candidates, rank_ctx)
     items = [_public_item(it) for it in result.items if is_timeline_item(it)]
 
+    # Ensure kind is set for TUI clients that prefer `kind` over `source_type`
+    for it in items:
+        if not it.get("kind") and it.get("source_type"):
+            it["kind"] = it["source_type"]
+        # Mirror reason chips into feed.reason_chips for nested readers
+        chips = it.get("reason_chips") or []
+        feed = it.get("feed") if isinstance(it.get("feed"), dict) else {}
+        if chips and not feed.get("reason_chips"):
+            feed = dict(feed)
+            feed["reason_chips"] = list(chips)
+            it["feed"] = feed
+
     store.log_impressions(user_id, query_id, items)
-    synth_enqueued = False
 
     took_ms = int((time.perf_counter() - t0) * 1000)
     return QueryResponse(
