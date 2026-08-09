@@ -21,10 +21,28 @@ TIMELINE_KINDS = frozenset({"x_post", "synthetic_post", "user_post"})
 # Pure-synth source types (diversity budget)
 SYNTH_SOURCE_TYPES = frozenset({"synthetic_post"})
 
+# Source priors are the *only* source_type differentiator in the pipeline
+# scorer (there is no hotness term downstream), so a few percent here is a
+# permanent thumb on the scale applied to every query.
+#
+# Previously: x_post 1.05 / user_post 1.00. Combined with mixer.hotness pinning
+# every in-app post to the floor (nothing in the app can like a post), a
+# colleague's post lost to scraped chatter twice on every tie. Rebalanced —
+# same 5% magnitude as before, just no longer pointed at the scraper:
+#
+#   user_post      1.05  a human on your team, writing in your workspace, is
+#                        the scarcest and most trustworthy content we have,
+#                        and it is the only content that is actually ours.
+#   x_post         1.00  neutral, not demoted. X still wins whenever it is
+#                        more relevant, fresher or genuinely popular — it has
+#                        a real engagement channel that in-app posts lack — it
+#                        just no longer wins ties for free.
+#   synthetic_post 1.00  unchanged. Synth is already capped by the MMR
+#                        diversity budget; taxing it here too would double-count.
 SOURCE_PRIORS: Dict[str, float] = {
-    "x_post": 1.05,
+    "x_post": 1.00,
     "synthetic_post": 1.00,
-    "user_post": 1.00,
+    "user_post": 1.05,
 }
 
 
@@ -45,10 +63,34 @@ class ProvenanceDict(TypedDict, total=False):
     author_handle: Optional[str]
 
 
+class SocialDict(TypedDict, total=False):
+    """Peer / cohort signals attached at query time.
+
+    Produced by the cohort merge (peer endorsement) and the synth origin
+    classifier; consumed by mixer.merge_and_score and ranking.scorer.
+    Every sub-key is optional — most candidates carry no ``social`` block at
+    all, and scoring must treat absent as zero rather than raising.
+    """
+
+    # "cohort" when a peer working the same problem explicitly saved this.
+    source: Optional[str]
+    # distinct peers who endorsed (store / context / use).
+    peer_count: int
+    # summed weighted endorsement across those peers.
+    endorse_weight: float
+    # for synthetic_post: whose work caused generation.
+    #   "cohort"  -> a peer's session      (boost)
+    #   "self"    -> your own session      (damp: echo of your own prompt)
+    #   "foreign" -> unrelated user        (dropped upstream; scored ~0 here)
+    synth_origin: Optional[str]
+    origin_handle: Optional[str]
+
+
 class FeedItemDict(TypedDict, total=False):
     """JSON-shaped FeedItem (schema-compatible).
 
-    Ranker-internal optional keys: embedding, content_hash, store_count, engagement.
+    Ranker-internal optional keys: embedding, content_hash, store_count,
+    engagement, social.
     """
 
     id: str
@@ -71,6 +113,7 @@ class FeedItemDict(TypedDict, total=False):
     content_hash: Optional[str]
     store_count: int
     engagement: Dict[str, Any]
+    social: SocialDict
 
 
 @dataclass

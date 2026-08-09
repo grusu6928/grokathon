@@ -49,28 +49,37 @@ def _startup() -> None:
         log = logging.getLogger("feeder")
 
         def _loop() -> None:
-            from app.feed_slice import generate_feed_slice, has_session_context, last_context
+            from app.feed_slice import generate_feed_slice, recent_contexts
 
             interval = int(os.environ.get("FEEDER_WORKER_INTERVAL_S", "40"))
+            # Cap fan-out: one tick generates for at most N recently-active users
+            # so a busy server cannot blow up a single tick.
+            max_users = max(1, int(os.environ.get("FEEDER_TICK_MAX_USERS", "3")))
             # No startup warm with default oauth/rust terms — that poisons the catalog.
             # Gen only after a real user query has set session context.
             while True:
                 time.sleep(max(15, interval))
-                if not has_session_context():
+                sessions = recent_contexts(limit=max_users)
+                if not sessions:
                     log.debug("feed tick skip — waiting for user session context")
                     continue
-                try:
-                    stats = generate_feed_slice(
-                        last_context(), synth=settings.feeder_enable_synth
-                    )
-                    log.info("feed tick %s", stats)
-                except Exception:
-                    log.exception("feed tick failed")
+                for uid, _ctx in sessions:
+                    try:
+                        # Pass user_id only: generate_feed_slice re-reads that
+                        # user's stored context (passing it back in would keep
+                        # refreshing its TTL and never let it go stale).
+                        stats = generate_feed_slice(
+                            user_id=uid, synth=settings.feeder_enable_synth
+                        )
+                        log.info("feed tick user=%s %s", uid or "-", stats)
+                    except Exception:
+                        log.exception("feed tick failed user=%s", uid or "-")
 
         threading.Thread(target=_loop, name="feeder-gen-loop", daemon=True).start()
         log.info(
-            "feeder-gen-loop started interval=%ss (no default warm)",
+            "feeder-gen-loop started interval=%ss max_users_per_tick=%s (no default warm)",
             os.environ.get("FEEDER_WORKER_INTERVAL_S", "40"),
+            os.environ.get("FEEDER_TICK_MAX_USERS", "3"),
         )
 
 

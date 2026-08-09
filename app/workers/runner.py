@@ -18,13 +18,21 @@ def main() -> None:
     settings = get_settings()
     log.info("worker starting role=%s fixture=%s", settings.feeder_role, settings.fixture_mode)
     # Warm catalog often so the dock never waits on LLM/X
-    interval = int(__import__("os").environ.get("FEEDER_WORKER_INTERVAL_S", "60"))
+    import os
+
+    interval = int(os.environ.get("FEEDER_WORKER_INTERVAL_S", "60"))
+    # Cap fan-out per tick so one tick cannot generate for unboundedly many users.
+    max_users = max(1, int(os.environ.get("FEEDER_TICK_MAX_USERS", "3")))
     while True:
         try:
-            from app.feed_slice import generate_feed_slice
+            from app.feed_slice import generate_feed_slice, recent_contexts
 
-            # One combined slice: X fetch + optional synth
-            generate_feed_slice(synth=settings.feeder_enable_synth)
+            # One combined slice per recently-active user: X fetch + optional synth
+            sessions = recent_contexts(limit=max_users)
+            if not sessions:
+                log.debug("worker tick skip — no user session context")
+            for uid, _ctx in sessions:
+                generate_feed_slice(user_id=uid, synth=settings.feeder_enable_synth)
         except Exception as e:
             log.exception("worker tick failed: %s", e)
         time.sleep(max(15, interval))

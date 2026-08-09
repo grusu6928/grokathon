@@ -33,6 +33,49 @@ W_USE_CONTEXT = 0.50
 W_DISMISS = -1.00
 W_SEEN = -0.50
 
+# Peer endorsement (ranking.md v2 — social).
+# A peer working the same problem explicitly saved this item. That is the
+# strongest human signal in the product, so it sits just under task_sim: at
+# full saturation it is worth 0.70, roughly a +0.7 swing in task_sim, enough
+# to lift a moderately-relevant peer pick over a highly-relevant stranger, but
+# never enough to float an off-topic item (task_sim ~0 + peer 0.70 still loses
+# to task_sim 0.8 + quality + recency).
+W_PEER = 0.70
+
+# Synth origin (see SocialDict.synth_origin).
+# Deliberately smaller than W_PEER: origin says who *caused* generation, not
+# that anyone judged the result useful.
+W_SYNTH_ORIGIN = 0.40
+SYNTH_ORIGIN_FACTORS: dict[str, float] = {
+    "cohort": 1.00,   # a peer's work produced it -> +0.40
+    "self": -0.50,    # echo of your own prompt   -> -0.20 (damped, not banned)
+    "foreign": -1.00, # unrelated user            -> -0.40, plus the hard damp below
+}
+
+# Defensive only. Foreign-origin synth is dropped upstream before scoring; if
+# one ever reaches us we pin it to ~2% of its score rather than trusting that
+# the filter ran.
+FOREIGN_ORIGIN_DAMP = 0.02
+
+# Peer saturation: log curve normalised so N distinct peers reads as "full".
+# 1 peer -> 0.43, 2 -> 0.68, 4 -> 1.00, 8 -> clamped at 1.00. An item saved by
+# eight people is worth ~2.3x one saved by one person, not 8x, so a single
+# popular artefact cannot own the slate.
+PEER_SATURATION_N = 4.0
+PEER_WEIGHT_REFERENCE = 4.0
+
+# Peer endorsement amplifies relevance, it does not substitute for it. Without
+# this gate a post saved by eight peers outranks a bang-on X post regardless of
+# whether it has anything to do with the query (calibration caught exactly that:
+# an 8-peer "team lunch poll" beating the on-topic result).
+# The gate is partial, not multiplicative-by-task_sim: cohort items are relevant
+# *by construction* (a peer working the same problem saved them) and the
+# heuristic bag-overlap task_sim is noisy when embeddings are missing, so a hard
+# gate would throw the signal away exactly when we most need it. Instead a fixed
+# fraction is always paid and the rest ramps in with relevance.
+PEER_GATE_SIM = 0.35          # task_sim at which peer credit is paid in full
+PEER_UNGATED_FRACTION = 0.35  # share of peer credit paid at task_sim == 0
+
 RECENCY_HALF_LIFE_HOURS = 36.0
 CODE_FENCE_RE = re.compile(r"```")
 TOKEN_RE = re.compile(r"[a-z0-9_]+", re.IGNORECASE)
@@ -193,6 +236,98 @@ def source_prior(item: FeedItemDict) -> float:
     return float(SOURCE_PRIORS.get(str(item.get("source_type", "")), 1.0))
 
 
+# ---------------------------------------------------------------------------
+# Social signals (peer endorsement + synth origin)
+#
+# The `social` block is attached at query time by the cohort merge and the
+# synth origin classifier. It is optional everywhere: most candidates (scraped
+# X posts, catalog items) will not have one, and none of these helpers may
+# raise on a malformed or missing block.
+# ---------------------------------------------------------------------------
+def social_of(item: FeedItemDict) -> dict:
+    """Return the item's `social` block, or {} if absent/malformed."""
+    s = item.get("social")
+    return s if isinstance(s, dict) else {}
+
+
+def _as_float(value: object, default: float = 0.0) -> float:
+    try:
+        if value is None or isinstance(value, bool):
+            return default
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def peer_endorsement(item: FeedItemDict) -> float:
+    """Saturating 0..1 strength of peer endorsement.
+
+    Blends distinct-peer count (breadth) with summed endorse_weight (intensity)
+    on log curves, then clamps. Cohort membership with no explicit count still
+    implies at least one endorser, so it earns the one-peer floor.
+    """
+    s = social_of(item)
+    if not s:
+        return 0.0
+    peers = int(max(0.0, _as_float(s.get("peer_count"))))
+    weight = max(0.0, _as_float(s.get("endorse_weight")))
+    if str(s.get("source") or "") == "cohort" and peers <= 0:
+        peers = 1
+    if peers <= 0 and weight <= 0.0:
+        return 0.0
+    count_sig = math.log1p(peers) / math.log1p(PEER_SATURATION_N)
+    weight_sig = math.log1p(weight) / math.log1p(PEER_WEIGHT_REFERENCE)
+    return max(0.0, min(1.0, 0.6 * count_sig + 0.4 * weight_sig))
+
+
+def peer_relevance_gate(task_sim: float) -> float:
+    """Fraction of peer credit earned at this relevance (PEER_UNGATED_FRACTION..1)."""
+    ramp = min(1.0, max(0.0, task_sim) / PEER_GATE_SIM)
+    return PEER_UNGATED_FRACTION + (1.0 - PEER_UNGATED_FRACTION) * ramp
+
+
+def synth_origin(item: FeedItemDict) -> str:
+    """'cohort' | 'self' | 'foreign' | '' (unknown / not synth)."""
+    return str(social_of(item).get("synth_origin") or "")
+
+
+def synth_origin_signal(item: FeedItemDict) -> float:
+    """Signed -1..1 origin weight (see SYNTH_ORIGIN_FACTORS)."""
+    return SYNTH_ORIGIN_FACTORS.get(synth_origin(item), 0.0)
+
+
+def damp_foreign_origin(final: float, item: FeedItemDict) -> float:
+    """Belt-and-braces floor for foreign-origin synth that slipped the filter."""
+    if synth_origin(item) != "foreign":
+        return final
+    return final * FOREIGN_ORIGIN_DAMP if final > 0.0 else final
+
+
+def social_reason_chips(item: FeedItemDict) -> list[str]:
+    """Chips for peer endorsement / synth origin (shared with the mixer)."""
+    s = social_of(item)
+    if not s:
+        return []
+    chips: list[str] = []
+    handle = str(s.get("origin_handle") or "").lstrip("@").strip()
+
+    if peer_endorsement(item) > 0.0:
+        peers = int(max(0.0, _as_float(s.get("peer_count"))))
+        if peers >= 2:
+            chips.append(f"Saved by {peers} peers")
+        elif handle:
+            chips.append(f"Saved by @{handle}")
+        else:
+            chips.append("Saved by a peer")
+
+    origin = synth_origin(item)
+    if origin == "cohort":
+        chips.append(f"From @{handle}'s work" if handle else "From peer work")
+    elif origin == "self":
+        chips.append("From your work")
+    return chips
+
+
 def score_components(item: FeedItemDict, ctx: RankContext) -> dict[str, float]:
     """Break out each term for demo / reason-chip introspection."""
     tsim = task_similarity(item, ctx)
@@ -205,6 +340,9 @@ def score_components(item: FeedItemDict, ctx: RankContext) -> dict[str, float]:
         "use_context_proxy": use_context_proxy(item, tsim),
         "topic_dismiss_rate": topic_dismiss_rate(item, ctx),
         "seen_recently": seen_recently(item, ctx),
+        # relevance-gated: reported as the effective contribution, not raw strength
+        "peer_endorsement": peer_endorsement(item) * peer_relevance_gate(tsim),
+        "synth_origin": synth_origin_signal(item),
         "source_prior": source_prior(item),
     }
     return comps
@@ -221,6 +359,10 @@ def weighted_score(components: dict[str, float]) -> float:
         + W_USE_CONTEXT * components["use_context_proxy"]
         + W_DISMISS * components["topic_dismiss_rate"]
         + W_SEEN * components["seen_recently"]
+        # .get() so hand-built component dicts (older callers / unit tests)
+        # that predate the social terms still score identically.
+        + W_PEER * components.get("peer_endorsement", 0.0)
+        + W_SYNTH_ORIGIN * components.get("synth_origin", 0.0)
     )
 
 
@@ -252,6 +394,10 @@ def build_reason_chips(
                 chips.insert(0, "Peer AI")
     elif kind == "user_post" or st == "user_post":
         chips.append("Shared post")
+
+    # Peer endorsement / synth origin — the reason we surfaced it at all,
+    # so it leads ahead of the topic match chip.
+    chips.extend(social_reason_chips(item))
 
     ai = item.get("ai") or {}
     if (item.get("ai_generated") or ai.get("generated")) and "AI" not in chips and "AI-generated" not in chips:
@@ -295,6 +441,7 @@ def score_item(item: FeedItemDict, ctx: RankContext) -> ScoredCandidate:
     comps = score_components(item, ctx)
     raw = weighted_score(comps)
     final = apply_source_prior(raw, comps["source_prior"])
+    final = damp_foreign_origin(final, item)
     chips = build_reason_chips(item, comps, ctx)
     return ScoredCandidate(
         item=item,
@@ -324,11 +471,22 @@ __all__ = [
     "W_USE_CONTEXT",
     "W_DISMISS",
     "W_SEEN",
+    "W_PEER",
+    "W_SYNTH_ORIGIN",
+    "SYNTH_ORIGIN_FACTORS",
+    "FOREIGN_ORIGIN_DAMP",
     "cosine_similarity",
     "tokenize",
     "task_similarity",
     "heuristic_task_sim",
     "recency_score",
+    "social_of",
+    "peer_endorsement",
+    "peer_relevance_gate",
+    "synth_origin",
+    "synth_origin_signal",
+    "damp_foreign_origin",
+    "social_reason_chips",
     "score_components",
     "weighted_score",
     "score_item",

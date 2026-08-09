@@ -66,7 +66,13 @@ def _check_api_key(authorization: Optional[str]) -> None:
 
 
 def _public_item(item: dict[str, Any]) -> dict[str, Any]:
-    """Strip internal fields before JSON response."""
+    """Strip internal fields before JSON response.
+
+    NOTE: `item["social"]` is part of the cross-lane contract (db.py attaches it
+    on cohort items, `_classify_synth_origin` on synth items, ranking/mixer read
+    it). It is deliberately NOT stripped here, and `QueryResponse.items` is
+    `list[dict[str, Any]]` so pydantic passes it through verbatim.
+    """
     out = dict(item)
     out.pop("embedding", None)
     out.pop("content_hash", None)
@@ -75,6 +81,122 @@ def _public_item(item: dict[str, Any]) -> dict[str, Any]:
     if "ai_generated" not in out:
         out["ai_generated"] = bool(prov.get("ai_generated"))
     return out
+
+
+def _handle_map(store: Any, user_ids: set[str]) -> dict[str, str]:
+    """id -> handle for known users. ONE query total, never one per item.
+
+    Returns {} on any failure / memory store; callers fall back to the raw id.
+    Membership of the returned dict also answers "is this a known user?".
+    """
+    ids = sorted({str(u) for u in user_ids if u})
+    if not ids or getattr(store, "_dsn", None) is None:
+        return {}
+    try:
+        with store._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, handle FROM feeder_users WHERE id = ANY(%s)", (ids,)
+            ).fetchall()
+        return {str(r["id"]): str(r.get("handle") or r["id"]) for r in rows}
+    except Exception as e:  # pragma: no cover - best effort
+        log.warning("handle lookup failed: %s", e)
+        return {}
+
+
+def _origin_user_id(item: dict[str, Any]) -> Optional[str]:
+    """Who was working when this synth post was generated.
+
+    Two implementations converged on this idea with different key names:
+    generate_post writes `triggered_by` / `triggered_by_user_id`, while the
+    peer-signal work wrote `origin_user_id`. Read all three so posts stored
+    under either scheme still classify.
+    """
+    prov = item.get("provenance") or {}
+    if not isinstance(prov, dict):
+        return None
+    for key in ("origin_user_id", "triggered_by_user_id", "triggered_by"):
+        oid = prov.get(key)
+        if oid and str(oid).strip():
+            return str(oid).strip()
+    return None
+
+
+def _classify_synth_origin(
+    candidates: list[dict[str, Any]],
+    *,
+    store: Any,
+    user_id: str,
+    cohort_user_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Populate `social.synth_origin` / `social.origin_handle`; drop foreign synth.
+
+    - origin in cohort  -> "cohort" (kept, boosted downstream)
+    - origin == caller  -> "self"
+    - known other user  -> "foreign" (DROPPED here)
+    - origin_user_id None -> left unset (unknown). NOT dropped: while lane B's
+      compat shim is live these are the bulk of synth and dropping them empties
+      the feed.
+    """
+    synth = [c for c in candidates if (c.get("source_type") or c.get("kind")) == "synthetic_post"]
+    if not synth:
+        return candidates
+
+    origins = {oid for oid in (_origin_user_id(c) for c in synth) if oid}
+    handles = _handle_map(store, origins | set(cohort_user_ids) | {user_id})
+
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    for c in candidates:
+        if (c.get("source_type") or c.get("kind")) != "synthetic_post":
+            kept.append(c)
+            continue
+        oid = _origin_user_id(c)
+        if oid is None:
+            kept.append(c)  # unknown origin — keep, leave synth_origin unset
+            continue
+        social = dict(c.get("social") or {}) if isinstance(c.get("social"), dict) else {}
+        handle = handles.get(oid) or oid
+        if oid in cohort_user_ids:
+            social["synth_origin"] = "cohort"
+        elif oid == user_id:
+            social["synth_origin"] = "self"
+        elif oid in handles:
+            dropped += 1
+            continue  # foreign origin — not this user's world, drop it
+        else:
+            # unknown id (not in feeder_users): treat as unknown, keep, no label
+            kept.append(c)
+            continue
+        social["origin_handle"] = str(handle).lstrip("@")
+        social.setdefault("source", "synth")
+        c["social"] = social
+        kept.append(c)
+    if dropped:
+        log.info("dropped %d foreign-origin synth items", dropped)
+    return kept
+
+
+def _social_chips(item: dict[str, Any]) -> list[str]:
+    """Human-readable chips for the social contract (TUI renders these)."""
+    social = item.get("social")
+    if not isinstance(social, dict):
+        return []
+    chips: list[str] = []
+    handle = str(social.get("origin_handle") or "").lstrip("@").strip()
+    if social.get("source") == "cohort":
+        peers = int(social.get("peer_count") or 0)
+        if peers >= 2:
+            chips.append(f"{peers} people near you saved this")
+        elif peers == 1:
+            chips.append("Someone near you saved this")
+        else:
+            chips.append("Saved by your cohort")
+    origin = social.get("synth_origin")
+    if origin == "cohort":
+        chips.append(f"from @{handle}'s session" if handle else "from a peer's session")
+    elif origin == "self":
+        chips.append("from your session")
+    return chips
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -139,7 +261,7 @@ def post_moment(
     )
     log.info("moment updated session=%s user=%s tokens=%d", session_id, user_id, len(topic_tokens))
     from app.feed_slice import remember_context
-    remember_context({"recent_prompts": body.recent_prompts})
+    remember_context({"recent_prompts": body.recent_prompts}, user_id=user_id)
     return OkResponse(ok=True)
 
 
@@ -188,7 +310,7 @@ def feed_query(
     try:
         from app.feed_slice import remember_context
 
-        remember_context(ctx)
+        remember_context(ctx, user_id=user_id)
     except Exception:
         pass
 
@@ -242,9 +364,26 @@ def feed_query(
     )
     cohort_user_ids = list({m["user_id"] for m in cohort_moments if m.get("user_id")})
     if cohort_user_ids:
-        engaged = store.items_engaged_by_users(
-            cohort_user_ids, actions=["store", "context", "use"], limit=20, hours=24
-        )
+        # No `actions=` override: db.py owns the weighted default action set
+        # (store/open/explain/discuss/context). Passing a list here silently
+        # discarded open/explain/discuss.
+        engaged = store.items_engaged_by_users(cohort_user_ids, limit=20, hours=24)
+        # merge_candidates keeps the FIRST copy of a duplicate, so an item that
+        # X/catalog already produced would silently swallow the cohort copy and
+        # its `social` block. Graft social onto the incumbent instead.
+        _by_key: dict[str, dict[str, Any]] = {}
+        for c in candidates:
+            if c.get("id"):
+                _by_key[f"id:{c['id']}"] = c
+            if c.get("content_hash"):
+                _by_key[f"h:{c['content_hash']}"] = c
+        for e in engaged:
+            soc = e.get("social")
+            if not isinstance(soc, dict):
+                continue
+            hit = _by_key.get(f"id:{e.get('id')}") or _by_key.get(f"h:{e.get('content_hash')}")
+            if hit is not None and not isinstance(hit.get("social"), dict):
+                hit["social"] = soc
         candidates = merge_candidates(candidates, engaged)
         sources_used.append("cohort")
         log.info("cohort moments=%d users=%d engaged=%d", len(cohort_moments), len(cohort_user_ids), len(engaged))
@@ -262,14 +401,16 @@ def feed_query(
 
             ctx_copy = dict(ctx)
             ws = body.workspace_key
+            bg_user_id = user_id  # explicit capture, no late binding
+            bg_synth = settings.feeder_enable_synth
 
             def _bg() -> None:
                 try:
                     stats = generate_feed_slice(
                         ctx_copy,
+                        user_id=bg_user_id,
                         workspace_key=ws,
-                        synth=settings.feeder_enable_synth,
-                        user_id=user_id,
+                        synth=bg_synth,
                     )
                     log.info("query-triggered gen %s", stats)
                 except Exception:
@@ -280,6 +421,25 @@ def feed_query(
             sources_used.append("gen_async")
         except Exception as e:
             log.warning("could not enqueue gen: %s", e)
+
+    # 3b. Synth origin classification (populates the social contract lane C scores).
+    try:
+        candidates = _classify_synth_origin(
+            candidates,
+            store=store,
+            user_id=user_id,
+            cohort_user_ids=set(cohort_user_ids),
+        )
+    except Exception:
+        log.exception("synth origin classification failed; leaving candidates as-is")
+
+    # Snapshot the social contract by item id so no downstream stage can lose it.
+    social_by_id: dict[str, dict[str, Any]] = {}
+    for c in candidates:
+        cid = c.get("id")
+        soc = c.get("social")
+        if cid and isinstance(soc, dict) and soc:
+            social_by_id[str(cid)] = soc
 
     # 4. Mixer score → pool ~20 → LLM rerank → load top K (default 5)
     dismissed_ids = store.recent_seen_ids(user_id)  # reuse for dismiss
@@ -326,6 +486,17 @@ def feed_query(
     for it in items:
         if not it.get("kind") and it.get("source_type"):
             it["kind"] = it["source_type"]
+        # E3: re-attach the social contract if any stage rebuilt the dict.
+        iid = str(it.get("id") or "")
+        if iid in social_by_id and not isinstance(it.get("social"), dict):
+            it["social"] = social_by_id[iid]
+        # E5: human-readable social chips (append, never clobber lane C's).
+        existing = list(it.get("reason_chips") or [])
+        for chip in _social_chips(it):
+            if chip not in existing:
+                existing.append(chip)
+        if existing:
+            it["reason_chips"] = existing
         # Mirror reason chips into feed.reason_chips for nested readers
         chips = it.get("reason_chips") or []
         feed = it.get("feed") if isinstance(it.get("feed"), dict) else {}

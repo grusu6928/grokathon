@@ -20,6 +20,45 @@ from app.sources.catalog import content_hash, load_fixture_catalog
 
 log = logging.getLogger("feeder.db")
 
+# ---------------------------------------------------------------------------
+# Cohort tuning
+# ---------------------------------------------------------------------------
+# ABSOLUTE cosine floor for twin matching -- NOT a rank cutoff.
+# A moment only counts as a "twin" if it is genuinely close to what the caller is
+# working on right now. Ordering by distance and taking LIMIT n has no bar at all:
+# at demo scale (3-5 users) that degrades "your cohort" into "everyone who was
+# online in the last 6 hours", which looks confident and means nothing.
+# Two real twins beat six strangers, and returning zero peers is a correct answer.
+COHORT_MIN_SIMILARITY: float = 0.45
+
+# ABSOLUTE floor for the token-overlap fallback (Jaccard over topic_tokens).
+# Used when there is no query embedding at all, and to top up with moments whose
+# own embedding is NULL. Jaccard runs colder than cosine on the same pair, so the
+# bar sits lower -- but it still REJECTS; it never keeps a row at a token score.
+COHORT_MIN_TOKEN_OVERLAP: float = 0.25
+
+# Candidate pool multiplier: over-fetch, then keep the best moment per user.
+_COHORT_POOL_MULTIPLIER: int = 4
+
+# Endorsement weights for cohort item pickup.
+# Source of truth is the Rust TUI (views/feeder/state.rs): it emits exactly
+# store / context / explain / discuss / open / dismiss.
+#   store   - deliberate save, strongest signal
+#   open    - left the feed to go read it
+#   explain - asked for more depth
+#   discuss - pulled it into the conversation
+#   context - fires on plain Enter, so it is the weakest positive
+#   dismiss - negative, deliberately absent
+# "use" was in the old default and is NEVER emitted by any client -- it was dead.
+COHORT_ENDORSE_WEIGHTS: dict[str, float] = {
+    "store": 1.0,
+    "open": 0.6,
+    "explain": 0.4,
+    "discuss": 0.4,
+    "context": 0.15,
+}
+COHORT_ENDORSE_ACTIONS: list[str] = list(COHORT_ENDORSE_WEIGHTS)
+
 _SCHEMA_CANDIDATES = [
     Path(__file__).resolve().parents[1] / "migrations_0001_init.sql",
     Path(__file__).resolve().parents[2]
@@ -866,40 +905,180 @@ class FeedStore:
         limit: int = 8,
         max_age_hours: int = 6,
     ) -> list[dict[str, Any]]:
-        """Find similar live moments for cohort. Prefer embedding cosine, fallback token overlap."""
+        """Find live moments that are genuinely close to the caller's current work.
+
+        Two paths, both gated by an ABSOLUTE floor:
+
+        * embedding path -- cosine against ``moments.embedding``. The floor
+          (:data:`COHORT_MIN_SIMILARITY`) lives in the SQL ``WHERE`` clause so the
+          database drops distant rows; we never see them.
+        * token path -- Jaccard over ``topic_tokens``, gated by
+          :data:`COHORT_MIN_TOKEN_OVERLAP`. Used outright when there is no query
+          embedding (a bogus ``"[0]"`` vector comparison is worse than no
+          comparison), and to top up moments whose own embedding is NULL.
+
+        Neither path degrades into "nearest N regardless of distance". An empty
+        list is a valid, correct answer when nobody is working on the same thing.
+        """
         if self._dsn is None:
             return []
+        if limit <= 0:
+            return []
+
+        tokens = [str(t) for t in (topic_tokens or []) if str(t).strip()]
+        vec = _vec_literal(embedding)
+        pool = max(limit * _COHORT_POOL_MULTIPLIER, limit)
+
+        rows: list[dict[str, Any]] = []
         try:
             with self._connect() as conn:
-                params = []
-                sql = """
-                    SELECT user_id, session_id, topic_tokens, prompt_summary,
-                           (1 - (embedding <=> %s::vector)) as sim
-                    FROM moments
-                    WHERE updated_at > now() - (%s || ' hours')::interval
-                """
-                params.extend([_vec_literal(embedding) or "[0]", max_age_hours])
-                if exclude_user_id:
-                    sql += " AND user_id != %s"
-                    params.append(exclude_user_id)
-                sql += " ORDER BY embedding <=> %s::vector LIMIT %s"
-                params.extend([_vec_literal(embedding) or "[0]", limit])
-                rows = conn.execute(sql, params).fetchall()
-                out = []
-                for r in rows:
-                    sim = float(r.get("sim") or 0.0)
-                    if sim < 0.3 and topic_tokens:  # fallback token overlap
-                        sim = self._token_overlap(r.get("topic_tokens") or [], topic_tokens)
-                    out.append({
-                        "user_id": r["user_id"],
-                        "session_id": r.get("session_id"),
-                        "topic_tokens": r.get("topic_tokens") or [],
-                        "sim": round(sim, 3),
-                    })
-                return out[:limit]
+                if vec:
+                    rows.extend(
+                        self._moments_by_embedding(
+                            conn, vec, exclude_user_id, pool, max_age_hours
+                        )
+                    )
+                    if tokens:
+                        # Top up with token twins the vector path structurally cannot
+                        # see: moments stored before/without an embedding. Restricted
+                        # to embedding IS NULL so a row the cosine floor already
+                        # rejected cannot sneak back in through the weaker gate.
+                        rows.extend(
+                            self._moments_by_tokens(
+                                conn,
+                                tokens,
+                                exclude_user_id,
+                                pool,
+                                max_age_hours,
+                                only_missing_embedding=True,
+                            )
+                        )
+                elif tokens:
+                    rows.extend(
+                        self._moments_by_tokens(
+                            conn,
+                            tokens,
+                            exclude_user_id,
+                            pool,
+                            max_age_hours,
+                            only_missing_embedding=False,
+                        )
+                    )
+                else:
+                    # No embedding and no tokens: nothing to match on. Anything we
+                    # returned here would be "whoever was online", not a cohort.
+                    log.debug("find_similar_moments: no embedding and no tokens, cohort empty")
+                    return []
         except Exception as e:
             log.warning("find_similar_moments failed: %s", e)
             return []
+
+        # Keep the single best moment per user -- a user with three open sessions is
+        # still one peer, and downstream counts distinct cohort users.
+        best: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            uid = r.get("user_id")
+            if not uid:
+                continue
+            prev = best.get(uid)
+            if prev is None or r["sim"] > prev["sim"]:
+                best[uid] = r
+
+        out = sorted(best.values(), key=lambda r: r["sim"], reverse=True)[:limit]
+        log.debug(
+            "find_similar_moments: %d twins (vector=%s tokens=%d floor=%.2f/%.2f)",
+            len(out),
+            bool(vec),
+            len(tokens),
+            COHORT_MIN_SIMILARITY,
+            COHORT_MIN_TOKEN_OVERLAP,
+        )
+        return out
+
+    def _moments_by_embedding(
+        self,
+        conn,
+        vec: str,
+        exclude_user_id: Optional[str],
+        pool: int,
+        max_age_hours: int,
+    ) -> list[dict[str, Any]]:
+        """Cosine path. The similarity floor is enforced by the database."""
+        params: list[Any] = [vec, max_age_hours, vec, COHORT_MIN_SIMILARITY]
+        sql = """
+            SELECT user_id, session_id, topic_tokens, prompt_summary,
+                   (1 - (embedding <=> %s::vector)) AS sim
+            FROM moments
+            WHERE updated_at > now() - (%s || ' hours')::interval
+              AND embedding IS NOT NULL
+              AND (1 - (embedding <=> %s::vector)) >= %s
+        """
+        if exclude_user_id:
+            sql += " AND user_id <> %s"
+            params.append(exclude_user_id)
+        sql += " ORDER BY embedding <=> %s::vector LIMIT %s"
+        params.extend([vec, pool])
+
+        out: list[dict[str, Any]] = []
+        for r in conn.execute(sql, params).fetchall():
+            sim = r.get("sim")
+            if sim is None:
+                continue
+            sim = float(sim)
+            if sim < COHORT_MIN_SIMILARITY:  # defensive; SQL already filtered
+                continue
+            out.append(
+                {
+                    "user_id": r["user_id"],
+                    "session_id": r.get("session_id"),
+                    "topic_tokens": r.get("topic_tokens") or [],
+                    "prompt_summary": r.get("prompt_summary"),
+                    "sim": round(sim, 3),
+                    "match": "embedding",
+                }
+            )
+        return out
+
+    def _moments_by_tokens(
+        self,
+        conn,
+        tokens: list[str],
+        exclude_user_id: Optional[str],
+        pool: int,
+        max_age_hours: int,
+        only_missing_embedding: bool,
+    ) -> list[dict[str, Any]]:
+        """Token-overlap path. Rejects below the floor -- it never keeps a weak row."""
+        params: list[Any] = [max_age_hours]
+        sql = """
+            SELECT user_id, session_id, topic_tokens, prompt_summary
+            FROM moments
+            WHERE updated_at > now() - (%s || ' hours')::interval
+        """
+        if only_missing_embedding:
+            sql += " AND embedding IS NULL"
+        if exclude_user_id:
+            sql += " AND user_id <> %s"
+            params.append(exclude_user_id)
+        sql += " ORDER BY updated_at DESC LIMIT %s"
+        params.append(pool)
+
+        out: list[dict[str, Any]] = []
+        for r in conn.execute(sql, params).fetchall():
+            sim = self._token_overlap(r.get("topic_tokens") or [], tokens)
+            if sim < COHORT_MIN_TOKEN_OVERLAP:
+                continue  # REJECT -- not a twin, drop the row entirely
+            out.append(
+                {
+                    "user_id": r["user_id"],
+                    "session_id": r.get("session_id"),
+                    "topic_tokens": r.get("topic_tokens") or [],
+                    "prompt_summary": r.get("prompt_summary"),
+                    "sim": round(sim, 3),
+                    "match": "tokens",
+                }
+            )
+        return out
 
     def _token_overlap(self, a: list[str], b: list[str]) -> float:
         if not a or not b:
@@ -912,30 +1091,94 @@ class FeedStore:
     def items_engaged_by_users(
         self, user_ids: list[str], actions: list[str] | None = None, limit: int = 30, hours: int = 24
     ) -> list[dict[str, Any]]:
-        """Items engaged by cohort users (from feedback + feed_items)."""
+        """Items endorsed by cohort users, weighted by how strong each action is.
+
+        Endorsement strength comes from :data:`COHORT_ENDORSE_WEIGHTS`
+        (store > open > explain ~ discuss > context). ``dismiss`` is negative and
+        excluded; ``use`` was in the old default and is never emitted by any client.
+
+        Aggregates instead of ``DISTINCT ON (fi.id)``: that collapsed every endorser
+        but one, so "four people saved this" and "one person saved this" looked
+        identical. Each returned item carries::
+
+            item["social"] = {"source": "cohort", "peer_count": int,
+                              "endorse_weight": float}
+        """
         if not user_ids:
             return []
-        actions = actions or ["store", "context", "use"]
+
+        weights = dict(COHORT_ENDORSE_WEIGHTS)
+        if actions:
+            wanted = [a for a in actions if a in weights]
+            dropped = [a for a in actions if a not in weights]
+            if dropped:
+                log.debug("items_engaged_by_users: ignoring unknown actions %s", dropped)
+            if wanted:
+                weights = {a: weights[a] for a in wanted}
+            else:
+                log.warning(
+                    "items_engaged_by_users: no known actions in %s, using defaults %s",
+                    actions,
+                    COHORT_ENDORSE_ACTIONS,
+                )
+        action_names = list(weights)
+        action_weights = [float(weights[a]) for a in action_names]
+
         if self._dsn is None:
             return []
         try:
             with self._connect() as conn:
                 rows = conn.execute(
                     """
-                    SELECT DISTINCT ON (fi.id)
-                      fi.id, fi.title, fi.body_md, fi.provenance, fi.embedding,
-                      fb.action, fb.meta
-                    FROM feedback fb
-                    JOIN feed_items fi ON fi.id = fb.item_id
-                    WHERE fb.user_id = ANY(%s)
-                      AND fb.action = ANY(%s)
-                      AND fb.created_at > now() - (%s || ' hours')::interval
-                    ORDER BY fi.id, fb.created_at DESC
+                    WITH per_user AS (
+                      -- One row per (item, endorser). A user who hit both context
+                      -- and store on an item counts once, at their strongest action.
+                      SELECT fb.item_id,
+                             fb.user_id,
+                             max(w.weight)     AS user_weight,
+                             max(fb.created_at) AS last_at
+                      FROM feedback fb
+                      JOIN unnest(%s::text[], %s::float8[]) AS w(action, weight)
+                        ON w.action = fb.action
+                      WHERE fb.user_id = ANY(%s)
+                        AND fb.created_at > now() - (%s || ' hours')::interval
+                      GROUP BY fb.item_id, fb.user_id
+                    ), per_item AS (
+                      SELECT item_id,
+                             count(*)::int    AS peer_count,
+                             sum(user_weight) AS endorse_weight,
+                             max(last_at)     AS last_at
+                      FROM per_user
+                      GROUP BY item_id
+                    )
+                    SELECT fi.id, fi.user_id, fi.author_id, fi.workspace_key,
+                           fi.source_type, fi.title, fi.body_md, fi.media,
+                           fi.provenance, fi.content_hash, fi.topic_key,
+                           fi.embedding::text AS embedding,
+                           fi.quality_score, fi.engagement, fi.created_at,
+                           pi.peer_count, pi.endorse_weight
+                    FROM per_item pi
+                    JOIN feed_items fi ON fi.id = pi.item_id
+                    ORDER BY pi.endorse_weight DESC, pi.peer_count DESC, pi.last_at DESC
                     LIMIT %s
                     """,
-                    (user_ids, actions, hours, limit),
+                    (action_names, action_weights, user_ids, hours, limit),
                 ).fetchall()
-                return [_row_to_item(dict(r)) for r in rows]
+
+                out: list[dict[str, Any]] = []
+                for r in rows:
+                    row = dict(r)
+                    peer_count = int(row.pop("peer_count", 0) or 0)
+                    endorse_weight = float(row.pop("endorse_weight", 0.0) or 0.0)
+                    item = _row_to_item(row)
+                    # Shared contract -- other lanes read these exact keys.
+                    item["social"] = {
+                        "source": "cohort",
+                        "peer_count": peer_count,
+                        "endorse_weight": round(endorse_weight, 3),
+                    }
+                    out.append(item)
+                return out
         except Exception as e:
             log.warning("items_engaged_by_users failed: %s", e)
             return []

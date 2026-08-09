@@ -17,7 +17,14 @@ import httpx
 
 from app.sources.search_terms import curate_search_terms, expand_query_variants
 from app.sources.x_api import fetch_x_posts
-from app.ranking.scorer import cosine_similarity, tokenize
+from app.ranking.scorer import (
+    cosine_similarity,
+    peer_endorsement,
+    social_of,
+    social_reason_chips,
+    synth_origin,
+    tokenize,
+)
 
 log = logging.getLogger("feeder.mixer")
 
@@ -28,6 +35,45 @@ SELF_SYNTH_BOOST = 1.05
 # Fetch pool size before LLM/heuristic rerank; dock loads top-K (default 5).
 FETCH_POOL = int(os.environ.get("FEEDER_FETCH_POOL", "20"))
 LOAD_TOP_K = int(os.environ.get("FEEDER_LOAD_TOP_K", "5"))
+# ---------------------------------------------------------------------------
+# Recall-stage weights
+#
+# This stage truncates to the top RECALL_LIMIT, so anything it drops is invisible
+# to the pipeline scorer no matter how the pipeline weights it. Peer and origin
+# signals therefore have to be honoured *here* as well, and the recall stage is
+# deliberately more generous with them than the pipeline is: over-recall costs
+# one extra candidate, under-recall costs the signal entirely.
+# ---------------------------------------------------------------------------
+RECALL_LIMIT = 50
+W_RECALL_SIM = 0.6
+W_RECALL_HOT = 0.3
+# Saturated peer term maxes out at 0.9 — on par with the whole sim+hotness
+# budget (0.6 + 0.3), so a peer-endorsed item survives truncation even with
+# mediocre keyword overlap. A single-peer item gets ~0.39, which is comparable
+# to a strongly-hot X post; it competes, it does not steamroll.
+W_RECALL_PEER = 0.9
+RECALL_SYNTH_ORIGIN_ADJ: dict[str, float] = {
+    "cohort": 0.35,   # a peer's work sparked this synth post
+    "self": -0.20,    # echo of your own prompt — keep, but behind everything else
+    "foreign": -5.0,  # defensive: dropped upstream; if seen, sink it outright
+}
+
+# --- hotness normalisation (per source_type) -------------------------------
+# X engagement counts and in-app endorsement are different scales measured by
+# different instruments. Comparing them raw meant a user_post with the
+# hardcoded {"likes":0,"reposts":0,"replies":0} scored a constant 1.0 while a
+# 100-like X post scored ~6.3 — with hotness at 30% of the recall score, human
+# posts were structurally unable to place. Each channel now maps into 0..1
+# against its own reference point.
+X_ENGAGEMENT_REFERENCE = 2000.0   # weighted X points (~1k likes) reads as 1.0
+IN_APP_ENDORSEMENT_REFERENCE = 8.0  # weighted in-app points reads as 1.0
+# In-app posts have no like button, so a zero count is *missing data*, not
+# measured unpopularity. Impute the neutral midpoint and let real endorsement
+# lift above it. X posts get a real measurement, so a genuine zero stays low —
+# but not zero, since freshly-scraped posts have had no time to accumulate.
+NEUTRAL_HOTNESS = 0.45
+X_HOTNESS_FLOOR = 0.10
+HOTNESS_HALF_LIFE_H = 12.0
 
 
 def build_query_pack(context: dict[str, Any], mutes: list[str]) -> list[str]:
@@ -309,13 +355,84 @@ def _parse_order(content: str, *, n: int) -> list[int]:
     return out
 
 
-def hotness(item: dict[str, Any]) -> float:
-    """Hotness from metrics (likes/rts/replies) + recency bias."""
+def _source_type_of(item: dict[str, Any]) -> str:
+    return str(item.get("source_type") or item.get("kind") or "")
+
+
+def _x_engagement_points(item: dict[str, Any]) -> float:
+    """Weighted X engagement (reposts > likes > replies)."""
     met = item.get("metrics") or item.get("engagement") or {}
-    likes = int(met.get("likes") or met.get("like_count") or 0)
-    rts = int(met.get("reposts") or met.get("retweet_count") or met.get("rt") or 0)
-    replies = int(met.get("replies") or met.get("reply_count") or 0)
-    base = math.log1p(likes * 2 + rts * 3 + replies) + 1.0
+    if not isinstance(met, dict):
+        return 0.0
+
+    def _n(*keys: str) -> int:
+        for k in keys:
+            v = met.get(k)
+            if v is None:
+                continue
+            try:
+                return max(0, int(v))
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    likes = _n("likes", "like_count")
+    rts = _n("reposts", "retweet_count", "rt")
+    replies = _n("replies", "reply_count")
+    return float(likes * 2 + rts * 3 + replies)
+
+
+def in_app_endorsement_points(item: dict[str, Any]) -> float:
+    """In-app popularity: distinct peers who saved it + summed endorse weight.
+
+    This is the stand-in for the like counts in-app posts can never earn.
+    """
+    s = social_of(item)
+    try:
+        peers = max(0.0, float(s.get("peer_count") or 0))
+    except (TypeError, ValueError):
+        peers = 0.0
+    try:
+        weight = max(0.0, float(s.get("endorse_weight") or 0.0))
+    except (TypeError, ValueError):
+        weight = 0.0
+    try:
+        stores = max(0.0, float(item.get("store_count") or 0))
+    except (TypeError, ValueError):
+        stores = 0.0
+    return peers * 2.0 + weight + stores
+
+
+def hotness(item: dict[str, Any]) -> float:
+    """Popularity in 0..1, normalised per source_type, then decayed by age.
+
+    X posts are scored against X engagement; in-app posts (user_post,
+    synthetic_post) are scored against in-app endorsement, with a neutral
+    imputation when no one has endorsed them yet — they must not be pinned to
+    the floor just because the app has no like button.
+    """
+    st = _source_type_of(item)
+    x_points = _x_engagement_points(item)
+    inapp_points = in_app_endorsement_points(item)
+
+    x_norm = math.log1p(x_points) / math.log1p(X_ENGAGEMENT_REFERENCE)
+    inapp_norm = math.log1p(inapp_points) / math.log1p(IN_APP_ENDORSEMENT_REFERENCE)
+
+    if st == "x_post":
+        base = max(x_norm, X_HOTNESS_FLOOR)
+        # A peer saving an X post is still an endorsement — let it lift.
+        if inapp_points > 0.0:
+            base = max(base, inapp_norm)
+    else:
+        base = max(NEUTRAL_HOTNESS, inapp_norm)
+        # Honour real X metrics if an in-app item happens to carry them
+        # (e.g. a quoted/reposted X item stored as a user_post).
+        if x_points > 0.0:
+            base = max(base, x_norm)
+
+    base = max(0.0, min(1.0, base))
+
+    # recency decay (assume created_at or default recent)
     ca = item.get("created_at") or ""
     if "T" in ca and "Z" in ca:
         try:
@@ -323,7 +440,7 @@ def hotness(item: dict[str, Any]) -> float:
 
             dt = datetime.fromisoformat(ca.replace("Z", "+00:00"))
             age_h = (datetime.now(timezone.utc) - dt).total_seconds() / 3600
-            base *= math.exp(-age_h / 12.0)
+            base *= math.exp(-age_h / HOTNESS_HALF_LIFE_H)
         except Exception:
             pass
     return round(base, 3)
@@ -387,59 +504,37 @@ def merge_and_score(
         if any(b.lower() in author_h or b.lower() in item_text.lower() for b in boosts):
             boost = 1.5
 
-        st = str(item.get("source_type") or item.get("kind") or "")
-        prov = item.get("provenance") if isinstance(item.get("provenance"), dict) else {}
-        triggered = prov.get("triggered_by") or prov.get("triggered_by_user_id")
-        triggered_s = str(triggered).strip() if triggered else ""
-        viewer_s = str(viewer_id).strip() if viewer_id else ""
+        # Peer endorsement — the reason cohort items were fetched at all.
+        # Deliberately NOT relevance-gated here (the pipeline scorer gates it):
+        # this stage only decides *membership* in the top-RECALL_LIMIT set, and
+        # the pipeline re-sorts from scratch, so an off-topic peer pick riding
+        # in costs one candidate slot while dropping one loses the signal for good.
+        peer = peer_endorsement(item)
 
-        peer_synth = (
-            st == "synthetic_post"
-            and bool(triggered_s)
-            and bool(viewer_s)
-            and triggered_s != viewer_s
-        )
-        self_synth = (
-            st == "synthetic_post"
-            and bool(triggered_s)
-            and bool(viewer_s)
-            and triggered_s == viewer_s
-        )
+        # synth origin — peer-sparked boosted, self-sparked damped, foreign sunk.
+        origin_adj = RECALL_SYNTH_ORIGIN_ADJ.get(synth_origin(item), 0.0)
 
-        if peer_synth and sim >= PEER_SYNTH_MIN_SIM:
-            boost *= PEER_SYNTH_BOOST
-        elif self_synth:
-            boost *= SELF_SYNTH_BOOST
-
-        final_score = (sim * 0.6 + h * 0.3 + penalty) * boost
+        final_score = (
+            sim * W_RECALL_SIM
+            + h * W_RECALL_HOT
+            + peer * W_RECALL_PEER
+            + origin_adj
+            + penalty
+        ) * boost
         item = dict(item)
         item["score"] = round(final_score, 3)
         item.setdefault("hotness", h)
         item.setdefault("task_sim", round(sim, 3))
-
-        if peer_synth and sim >= PEER_SYNTH_MIN_SIM:
-            # Preserve concurrent chips (Imagine, Matched:, LLM rank, pack terms)
-            existing = item.get("reason_chips") or []
-            if not isinstance(existing, list):
-                existing = []
-            other = [c for c in existing if str(c) not in ("AI", "Peer AI")]
-            chips = ["Peer AI", "AI"] + other
-            item["reason_chips"] = chips
-            feed = item.get("feed") if isinstance(item.get("feed"), dict) else {}
-            feed = dict(feed)
-            # Keep feed chips in sync but do not drop Imagine / media labels
-            feed_other = [
-                c
-                for c in (feed.get("reason_chips") or existing)
-                if str(c) not in ("AI", "Peer AI")
-            ]
-            feed["reason_chips"] = ["Peer AI", "AI"] + feed_other
-            item["feed"] = feed
-
+        if peer > 0.0:
+            item.setdefault("peer_signal", round(peer, 3))
+        chips = social_reason_chips(item)
+        if chips:
+            existing = list(item.get("reason_chips") or [])
+            item["reason_chips"] = existing + [c for c in chips if c not in existing]
         scored.append((final_score, item))
 
     scored.sort(key=lambda x: -x[0])
-    # Keep a wide pool for LLM rerank (FETCH_POOL), not just top-10
-    result = [it for _, it in scored[: max(FETCH_POOL, 50)]]
+    # Wide pool: routes.py LLM-reranks these down to LOAD_TOP_K.
+    result = [it for _, it in scored[: max(FETCH_POOL, RECALL_LIMIT)]]
     log.debug("merge_and_score: %d candidates -> %d scored", len(candidates), len(result))
     return result

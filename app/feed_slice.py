@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
+import threading
+import time
+from collections import OrderedDict
 from typing import Any
 
 from app.db import get_store
@@ -26,51 +30,169 @@ _DEFAULT_CONTEXT = {
 }
 
 
-# Last context seen by a *real* user query — background loop reuses it.
-# Never fall back to hardcoded oauth/rust defaults for gen (that poisons catalog).
-_LAST_CONTEXT: dict[str, Any] | None = None
+# --------------------------------------------------------------------------
+# Per-user session context
+#
+# Last context seen by a *real* user query, keyed by user id — background gen
+# reuses it. Never fall back to hardcoded oauth/rust defaults for gen (that
+# poisons the catalog).
+#
+# The map is bounded twice over: entries older than the TTL are dropped, and
+# the map is an LRU capped at _CONTEXT_MAX_USERS. This is a long-lived process,
+# so an unbounded dict keyed by user id would be a slow memory leak.
+# --------------------------------------------------------------------------
+
+# A few hours — a context is only useful while the session is warm.
+CONTEXT_TTL_S: float = float(os.environ.get("FEEDER_CONTEXT_TTL_S", "10800"))  # 3h
+CONTEXT_MAX_USERS: int = int(os.environ.get("FEEDER_CONTEXT_MAX_USERS", "256"))
+
+# TODO(lane-E): remove shim — key used when a caller has no user_id yet.
+_ANON_USER_KEY = "__anon__"
+
+_CONTEXT_LOCK = threading.Lock()
+# user_id -> {"context": dict, "ts": monotonic seconds}; ordered oldest -> newest.
+_CONTEXTS: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_shim_warned = False
 
 
-def remember_context(context: dict[str, Any] | None) -> None:
-    global _LAST_CONTEXT
+def _clean_context(context: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize recent_prompts; return None for empty / bootstrap junk."""
     if not context:
-        return
+        return None
     prompts = context.get("recent_prompts") or []
     if isinstance(prompts, str):
         prompts = [prompts]
-    # Ignore empty / bootstrap junk
     cleaned = [str(p).strip() for p in prompts if str(p).strip()]
     if not cleaned and not (context.get("error_snippet") or "").strip():
+        return None
+    out = dict(context)
+    out["recent_prompts"] = cleaned
+    return out
+
+
+def _prune_locked(now: float) -> None:
+    """Drop expired entries, then LRU-evict down to the cap. Caller holds lock."""
+    for uid in [u for u, e in _CONTEXTS.items() if now - e["ts"] > CONTEXT_TTL_S]:
+        _CONTEXTS.pop(uid, None)
+    while len(_CONTEXTS) > CONTEXT_MAX_USERS:
+        _CONTEXTS.popitem(last=False)  # oldest touched
+
+
+def remember_context(context: dict[str, Any] | None, *, user_id: str | None = None) -> None:
+    """Store this user's current work context.
+
+    ``user_id=None`` is a temporary compatibility shim: the context is stored
+    under an anonymous sentinel key so pre-per-user callers keep working.
+    """
+    global _shim_warned
+    cleaned = _clean_context(context)
+    if cleaned is None:
         return
-    _LAST_CONTEXT = dict(context)
-    _LAST_CONTEXT["recent_prompts"] = cleaned
+    key = str(user_id) if user_id else _ANON_USER_KEY
+    if key == _ANON_USER_KEY:
+        # TODO(lane-E): remove shim — routes.py must pass user_id.
+        if not _shim_warned:
+            _shim_warned = True
+            log.warning(
+                "remember_context() called without user_id — deprecated, "
+                "storing under anonymous key; contexts cannot be isolated per user"
+            )
+        else:
+            log.debug("remember_context() without user_id (anonymous key)")
+    now = time.monotonic()
+    with _CONTEXT_LOCK:
+        _CONTEXTS.pop(key, None)  # re-insert so ordering is most-recent-last
+        _CONTEXTS[key] = {"context": cleaned, "ts": now}
+        _prune_locked(now)
 
 
-def last_context() -> dict[str, Any] | None:
-    """Return last user session context, or None if none yet (skip blind gen)."""
-    return dict(_LAST_CONTEXT) if _LAST_CONTEXT else None
+def _lookup(user_id: str | None) -> tuple[str | None, dict[str, Any]] | None:
+    """Resolve (owner_user_id, context) for a user; None user_id -> most recent."""
+    now = time.monotonic()
+    with _CONTEXT_LOCK:
+        _prune_locked(now)
+        if user_id:
+            entry = _CONTEXTS.get(str(user_id))
+            return (str(user_id), dict(entry["context"])) if entry else None
+        # TODO(lane-E): remove shim — no user_id: prefer the anonymous bucket,
+        # else the most recently touched user.
+        entry = _CONTEXTS.get(_ANON_USER_KEY)
+        if entry:
+            return (None, dict(entry["context"]))
+        for key in reversed(_CONTEXTS):
+            return (None if key == _ANON_USER_KEY else key, dict(_CONTEXTS[key]["context"]))
+    return None
 
 
-def has_session_context() -> bool:
-    return _LAST_CONTEXT is not None
+def last_context(user_id: str | None = None) -> dict[str, Any] | None:
+    """Return this user's last session context, or None (skip blind gen)."""
+    found = _lookup(user_id)
+    return found[1] if found else None
+
+
+def has_session_context(user_id: str | None = None) -> bool:
+    """True if we have a live context for this user (or for anyone, if None)."""
+    if user_id:
+        return _lookup(user_id) is not None
+    now = time.monotonic()
+    with _CONTEXT_LOCK:
+        _prune_locked(now)
+        return bool(_CONTEXTS)
+
+
+def recent_contexts(limit: int = 3) -> list[tuple[str | None, dict[str, Any]]]:
+    """Most-recently-active user contexts, newest first.
+
+    Returns ``(user_id, context)`` pairs; ``user_id`` is None for contexts
+    stored through the no-user_id shim. Callers cap fan-out with ``limit``.
+    """
+    if limit <= 0:
+        return []
+    now = time.monotonic()
+    out: list[tuple[str | None, dict[str, Any]]] = []
+    with _CONTEXT_LOCK:
+        _prune_locked(now)
+        for key in reversed(_CONTEXTS):
+            out.append(
+                (None if key == _ANON_USER_KEY else key, dict(_CONTEXTS[key]["context"]))
+            )
+            if len(out) >= limit:
+                break
+    return out
+
+
+def forget_context(user_id: str | None = None) -> None:
+    """Drop one user's context (None clears everything). Mostly for tests."""
+    with _CONTEXT_LOCK:
+        if user_id is None:
+            _CONTEXTS.clear()
+        else:
+            _CONTEXTS.pop(str(user_id), None)
 
 
 def generate_feed_slice(
     context: dict[str, Any] | None = None,
     usage: list[dict[str, Any]] | None = None,
     *,
+    user_id: str | None = None,
     workspace_key: str | None = None,
     synth: bool = True,
-    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Materialize a *small* slate into the catalog. Safe to call from worker.
+
+    ``user_id`` is whose work this slice is generated from: it selects the
+    session context and is stamped onto synth posts as provenance origin.
 
     Caps: few X posts + at most one synth so the feed stays fresh and
     query-shaped rather than a giant dump.
     """
+    origin_user_id = str(user_id) if user_id else None
     if context:
-        remember_context(context)
-    ctx = context or last_context()
+        remember_context(context, user_id=user_id)
+        ctx: dict[str, Any] | None = context
+    else:
+        found = _lookup(user_id)
+        origin_user_id, ctx = (found[0], found[1]) if found else (origin_user_id, None)
     if not ctx:
         log.info("feed_slice skip — no user session context yet")
         return {"terms": [], "x_upserted": 0, "synth_upserted": 0, "skipped": True}
@@ -115,13 +237,19 @@ def generate_feed_slice(
             seed_x_posts=x_posts[:2],
             existing_similar=existing,
             workspace_key=workspace_key,
-            triggered_by=user_id,
+            triggered_by=origin_user_id,
         )
         if post:
             store.upsert_item(post)
             synth_n = 1
 
-    log.info("feed_slice user=%s terms=%s x=%d synth=%d", user_id, terms[:3], x_n, synth_n)
+    log.info(
+        "feed_slice user=%s terms=%s x=%d synth=%d",
+        origin_user_id or "-",
+        terms[:3],
+        x_n,
+        synth_n,
+    )
     return {"terms": terms, "x_upserted": x_n, "synth_upserted": synth_n}
 
 
