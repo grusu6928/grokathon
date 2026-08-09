@@ -1,5 +1,5 @@
 # Source before launching Grok Build TUI for LIVE multiplayer
-export FEEDER_BASE_URL="${FEEDER_BASE_URL:-https://feeder-api-production.up.railway.app}"
+export FEEDER_BASE_URL="${FEEDER_BASE_URL:-https://jam-api-production.up.railway.app}"
 export FEEDER_URL="$FEEDER_BASE_URL"
 export GROK_FEEDER=1
 # unique per person:

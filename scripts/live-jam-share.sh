@@ -2,7 +2,7 @@
 # Create a LIVE jam on Railway production and print share instructions for two TUIs.
 set -euo pipefail
 
-BASE="${FEEDER_BASE_URL:-https://feeder-api-production.up.railway.app}"
+BASE="${FEEDER_BASE_URL:-https://jam-api-production.up.railway.app}"
 BASE="${BASE%/}"
 TITLE="${1:-george-abi live}"
 HOST_ORIGIN="${JAM_ORIGIN:-george}"
